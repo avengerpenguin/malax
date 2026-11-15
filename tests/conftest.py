@@ -56,11 +56,18 @@ class ResponsesAPI:
         ]
 
     def create(
-        self, *, user, system=None, image_url=None, max_tokens=None, **sampling
+        self,
+        *,
+        user,
+        model=MODEL,
+        system=None,
+        image_url=None,
+        max_tokens=None,
+        **sampling,
     ) -> Result:
         kwargs = {"max_output_tokens": max_tokens} if max_tokens else {}
         r = self.client.responses.create(
-            model=MODEL,
+            model=model,
             instructions=system,
             input=[{"role": "user", "content": self._content(user, image_url)}],
             **kwargs,
@@ -94,11 +101,18 @@ class ChatCompletionsAPI:
         return [*system_msg, {"role": "user", "content": content}]
 
     def create(
-        self, *, user, system=None, image_url=None, max_tokens=None, **sampling
+        self,
+        *,
+        user,
+        model=MODEL,
+        system=None,
+        image_url=None,
+        max_tokens=None,
+        **sampling,
     ) -> Result:
         kwargs = {"max_tokens": max_tokens} if max_tokens else {}
         c = self.client.chat.completions.create(
-            model=MODEL,
+            model=model,
             messages=self._messages(user, system, image_url),
             **kwargs,
             **sampling,

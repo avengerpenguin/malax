@@ -28,6 +28,9 @@ def clear_mlx_cache_sync():
 
 
 def load_sync(loader: Callable[[], Any]) -> Any:
+    # Free anything left behind (e.g. a model from a request that was cancelled) before allocating.
+    gc.collect()
+    mx.clear_cache()
     model = loader()
     # Free intermediates from loading (e.g. LoRA baking) before generation needs the memory.
     gc.collect()
@@ -56,7 +59,21 @@ class ActiveModel:
         self.waiting_requests: int = 0
 
     async def run(self, func, *args, **kwargs):
-        return await run_on_mlx_thread(self.executor, func, *args, **kwargs)
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(self.executor, lambda: func(*args, **kwargs))
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # The MLX thread can't be interrupted. Don't let the caller release the lock
+            # (and let another model load) until this job has really finished.
+            while not future.done():
+                try:
+                    await asyncio.shield(future)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            raise
 
     @asynccontextmanager
     async def session(self):
@@ -78,8 +95,15 @@ class ActiveModel:
         await self.unload()
 
         print(f"Loading model: {name}")
-        self.model = await self.run(load_sync, loader)
-        self.name = name
+
+        def load_and_store() -> Any:
+            # Store on the MLX thread so a cancelled caller can't drop the result,
+            # leaving the model in memory with nothing pointing to it to unload.
+            model = load_sync(loader)
+            self.model, self.name = model, name
+            return model
+
+        await self.run(load_and_store)
         print(f"Loaded model: {name} ({memory_stats()})")
 
         return self.model
@@ -105,6 +129,8 @@ class ActiveModel:
 
         if ref is not None and (leaked := ref()) is not None:
             holders = [type(r).__name__ for r in gc.get_referrers(leaked)]
-            print(f"WARNING: model still alive after unload, referenced by: {holders}")
             del leaked
+            raise RuntimeError(
+                f"Previous model still alive after unload (held by {holders}); refusing to load another"
+            )
         print(f"Unloaded ({memory_stats()})")

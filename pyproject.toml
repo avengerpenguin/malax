@@ -17,6 +17,8 @@ dependencies = [
     "uvicorn",
     "pillow",
     "pydantic",
+    "mlx-audio",
+    "llguidance",
 ]
 
 [project.optional-dependencies]

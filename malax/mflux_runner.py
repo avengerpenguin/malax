@@ -13,9 +13,11 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import HTTPException
+from mflux.cli.defaults.defaults import MFLUX_LORA_CACHE_DIR
 from mflux.models.common.config import ModelConfig
 from mflux.models.common.config.model_config import AVAILABLE_MODELS
 from PIL import Image
@@ -151,6 +153,22 @@ def model_config_names() -> list[str]:
     return sorted(MFLUX_CONFIG_NAMES)
 
 
+def prepare_lora_path(spec: str) -> str:
+    """Work around mflux failing on 'owner/repo:dir/file.safetensors'.
+
+    mflux downloads the file, then links it to MFLUX_LORA_CACHE_DIR/dir/file.safetensors without
+    creating dir/, and reports the failure as 'Could not find LoRA file'. Create dir/ up front.
+    """
+    if spec.startswith("hf:") or Path(spec).expanduser().exists():
+        return spec
+    repo_id, sep, filename = spec.partition(":")
+    if not sep or repo_id.count("/") != 1:
+        return spec
+    if "/" in filename:
+        (MFLUX_LORA_CACHE_DIR / filename).parent.mkdir(parents=True, exist_ok=True)
+    return f"{repo_id}:{filename}"
+
+
 def mflux_loader(request: ImageGenerationRequest) -> tuple[type, Callable[[], Any]]:
     """Resolve '<module>.<Class>/<config or repo>' into the class and a function that builds the model."""
     # `config_ref`, not `config_name`, so the module-level config_name() isn't shadowed.
@@ -204,7 +222,12 @@ def mflux_loader(request: ImageGenerationRequest) -> tuple[type, Callable[[], An
             )
         kwargs["model_path"] = config_ref
 
-    return model_class, lambda: model_class(**kwargs)
+    def build() -> Any:
+        if "lora_paths" in kwargs:
+            kwargs["lora_paths"] = [prepare_lora_path(p) for p in kwargs["lora_paths"]]
+        return model_class(**kwargs)
+
+    return model_class, build
 
 
 # The mflux CLI's default. The Python API defaults to None, which skips the input image without an error.

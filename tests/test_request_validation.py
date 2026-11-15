@@ -93,3 +93,38 @@ def test_unreadable_image_data_uri_is_400(api):
 
     with pytest.raises(openai.BadRequestError):
         api.create(user="what is this?", image_url=data_uri("conftest.py", "image/png"))
+
+
+CHAT = {"model": "-", "messages": [{"role": "user", "content": "hi"}]}
+TOOL = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object"}},
+}
+
+
+@pytest.mark.parametrize(
+    "body, status",
+    [
+        (
+            {
+                "tools": [TOOL],
+                "tool_choice": {"type": "function", "function": {"name": "nope"}},
+            },
+            400,
+        ),
+        ({"tool_choice": "required"}, 400),  # nothing to call
+        ({"response_format": {"type": "json_schema"}}, 400),  # schema missing
+        ({"response_format": {"type": "yaml"}}, 422),
+    ],
+    ids=[
+        "unknown-tool-choice",
+        "required-without-tools",
+        "schema-missing",
+        "bad-format-type",
+    ],
+)
+def test_chat_rejects(http_client, body, status):
+    assert (
+        http_client.post("/v1/chat/completions", json={**CHAT, **body}).status_code
+        == status
+    )

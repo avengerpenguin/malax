@@ -12,16 +12,16 @@ from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import mlx.core as mx
 import requests
 from PIL import Image
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from huggingface_hub import scan_cache_dir
 from huggingface_hub.utils import CacheNotFound
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, ConfigDict, Field
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 
@@ -33,7 +33,9 @@ from malax.mflux_runner import (
     run_mflux,
 )
 from malax.mlx_runtime import ActiveModel
+from malax.tts_runner import SpeechRequest, check_format, run_speech
 from malax.vlm_runner import GenerationStats, stream_mlx_generate
+from malax.tool_calls import ToolCallSplitter, split_tool_calls, ParsedToolCall
 
 USER_AGENT = os.getenv("HTTP_USER_AGENT", "malax/0.1 (local ML gateway)")
 # MLX keeps freed buffers for reuse; uncapped, that cache can be as big as the model itself.
@@ -80,14 +82,64 @@ class ChatContentPart(BaseModel):
     image_url: ChatImageURL | str | None = None
 
 
+class ChatToolCallFunction(BaseModel):
+    name: str
+    arguments: str = ""  # JSON-encoded
+
+
+class ChatToolCall(BaseModel):
+    id: str
+    type: Literal["function"] = "function"
+    function: ChatToolCallFunction
+
+
 class ChatMessage(BaseModel):
     role: str
     # None is valid for assistant messages that only carried tool calls.
     content: str | list[ChatContentPart] | None = None
+    tool_calls: list[ChatToolCall] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+class ChatFunction(BaseModel):
+    name: str
+    description: str | None = None
+    # Templates read parameters.properties, so never leave it out.
+    parameters: dict[str, Any] = {"type": "object", "properties": {}}
+    strict: bool | None = None
+
+
+class ChatTool(BaseModel):
+    type: Literal["function"] = "function"
+    function: ChatFunction
+
+
+class ChatNamedFunction(BaseModel):
+    name: str
+
+
+class ChatNamedToolChoice(BaseModel):
+    type: Literal["function"] = "function"
+    function: ChatNamedFunction
 
 
 class ChatStreamOptions(BaseModel):
     include_usage: bool = False
+
+
+class ChatJSONSchema(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    name: str
+    description: str | None = None
+    schema_: dict[str, Any] | None = Field(default=None, alias="schema")
+    strict: bool | None = None
+
+
+class ChatResponseFormat(BaseModel):
+    type: Literal["text", "json_object", "json_schema"]
+    json_schema: ChatJSONSchema | None = None
 
 
 class ChatCompletionsRequest(BaseModel):
@@ -100,6 +152,10 @@ class ChatCompletionsRequest(BaseModel):
     top_p: float | None = None
     stream: bool = False
     stream_options: ChatStreamOptions | None = None
+    tools: list[ChatTool] | None = None
+    tool_choice: Literal["none", "auto", "required"] | ChatNamedToolChoice | None = None
+    parallel_tool_calls: bool = True
+    response_format: ChatResponseFormat | None = None
 
     def token_limit(self) -> int:
         return self.max_completion_tokens or self.max_tokens or DEFAULT_MAX_TOKENS
@@ -109,13 +165,18 @@ class ChatCompletionsRequest(BaseModel):
 async def lifespan(app: FastAPI):
     executor = ThreadPoolExecutor(max_workers=1)
     active_model = ActiveModel(executor)
+    # Small enough to stay loaded beside a large chat or image model; the shared single-worker
+    # executor still runs all MLX work one call at a time.
+    speech_model = ActiveModel(executor)
     app.state.mlx_executor = executor
     app.state.active_model = active_model
+    app.state.speech_model = speech_model
     mx.set_cache_limit(int(MLX_CACHE_LIMIT_GB * 1024**3))
     print("Local ML gateway starting")
 
     yield
 
+    await speech_model.unload()
     await active_model.unload()
     executor.shutdown(wait=True, cancel_futures=False)
 
@@ -134,8 +195,13 @@ def get_active_model(request: Request) -> ActiveModel:
     return request.app.state.active_model
 
 
+def get_speech_model(request: Request) -> ActiveModel:
+    return request.app.state.speech_model
+
+
 MlxExecutorDep = Annotated[ThreadPoolExecutor, Depends(get_mlx_executor)]
 ActiveModelDep = Annotated[ActiveModel, Depends(get_active_model)]
+SpeechModelDep = Annotated[ActiveModel, Depends(get_speech_model)]
 
 
 def now_unix() -> int:
@@ -273,9 +339,26 @@ def to_chat_messages(
     return messages, images
 
 
+def template_tool_call(call: ChatToolCall) -> dict[str, Any]:
+    """OpenAI sends arguments as a JSON string; chat templates iterate over them as a dict."""
+    raw = call.function.arguments
+    try:
+        arguments = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Arguments of tool call '{call.id}' are not valid JSON",
+        )
+    return {
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.function.name, "arguments": arguments},
+    }
+
+
 def chat_to_messages(
     request: ChatCompletionsRequest,
-) -> tuple[list[dict[str, str]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Flatten Chat Completions messages into text-only chat messages plus a list of image URLs."""
     messages = []
     images = []
@@ -285,23 +368,87 @@ def chat_to_messages(
         role = "system" if message.role == "developer" else message.role
 
         if message.content is None or isinstance(message.content, str):
-            messages.append({"role": role, "content": message.content or ""})
-            continue
+            content = message.content or ""
+        else:
+            texts = []
+            for part in message.content:
+                if part.type == "text":
+                    texts.append(part.text or "")
+                elif part.type == "image_url" and part.image_url is not None:
+                    url = (
+                        part.image_url
+                        if isinstance(part.image_url, str)
+                        else part.image_url.url
+                    )
+                    images.append(url)
+            content = "\n".join(texts)
 
-        texts = []
-        for part in message.content:
-            if part.type == "text":
-                texts.append(part.text or "")
-            elif part.type == "image_url" and part.image_url is not None:
-                url = (
-                    part.image_url
-                    if isinstance(part.image_url, str)
-                    else part.image_url.url
-                )
-                images.append(url)
-        messages.append({"role": role, "content": "\n".join(texts)})
+        entry: dict[str, Any] = {"role": role, "content": content}
+        if message.tool_calls:
+            entry["tool_calls"] = [template_tool_call(c) for c in message.tool_calls]
+        if message.tool_call_id is not None:
+            entry["tool_call_id"] = message.tool_call_id
+        if role == "tool" and message.name:
+            entry["name"] = message.name
+        messages.append(entry)
 
     return messages, images
+
+
+def active_tools(request: ChatCompletionsRequest) -> list[dict[str, Any]] | None:
+    """The tools to show the model, after checking tool_choice against them."""
+    tools = [tool.model_dump(exclude_none=True) for tool in request.tools or []]
+    choice = request.tool_choice
+
+    if choice == "none":
+        return None
+    if choice == "required" and not tools:
+        raise HTTPException(
+            status_code=400, detail="tool_choice 'required' needs at least one tool"
+        )
+    if isinstance(choice, ChatNamedToolChoice):
+        named = [t for t in tools if t["function"]["name"] == choice.function.name]
+        if not named:
+            raise HTTPException(
+                status_code=400,
+                detail=f"tool_choice names '{choice.function.name}', which is not in tools",
+            )
+        # Without constrained decoding, offering only the named tool is the strongest push available.
+        return named
+    return tools or None
+
+
+def output_schema(request: ChatCompletionsRequest) -> dict[str, Any] | None:
+    """The JSON schema to constrain decoding to, or None for free text."""
+    fmt = request.response_format
+    if fmt is None or fmt.type == "text":
+        return None
+    if fmt.type == "json_object":
+        return {"type": "object"}
+    if fmt.json_schema is None or fmt.json_schema.schema_ is None:
+        raise HTTPException(
+            status_code=400,
+            detail="response_format 'json_schema' needs json_schema.schema",
+        )
+    return fmt.json_schema.schema_
+
+
+def with_format_instruction(
+    messages: list[dict[str, Any]], schema: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Tell the model the format the grammar will enforce, so it cooperates instead of fighting it."""
+    instruction = (
+        "Respond only with a JSON object."
+        if schema == {"type": "object"}
+        else f"Respond only with JSON matching this schema:\n{json.dumps(schema)}"
+    )
+    if messages and messages[0]["role"] == "system":
+        first = messages[0]
+        return [
+            {**first, "content": f"{first['content']}\n\n{instruction}".strip()},
+            *messages[1:],
+        ]
+    return [{"role": "system", "content": instruction}, *messages]
 
 
 async def fetch_images(urls: list[str]) -> list[Image.Image]:
@@ -406,7 +553,13 @@ def chat_completion_object(
     completion_id: str,
     text: str,
     stats: GenerationStats,
+    tool_calls: list[ParsedToolCall] = (),
 ) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant", "content": text}
+    if tool_calls:
+        message["content"] = text or None
+        message["tool_calls"] = [call.to_openai() for call in tool_calls]
+
     return {
         "id": completion_id,
         "object": "chat.completion",
@@ -415,8 +568,10 @@ def chat_completion_object(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": chat_finish_reason(request, stats),
+                "message": message,
+                "finish_reason": "tool_calls"
+                if tool_calls
+                else chat_finish_reason(request, stats),
                 "logprobs": None,
             }
         ],
@@ -430,6 +585,7 @@ async def stream_chat_chunks(
     stats: GenerationStats,
     request: ChatCompletionsRequest,
     completion_id: str,
+    tools: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[str]:
     created = now_unix()
 
@@ -456,10 +612,31 @@ async def stream_chat_chunks(
 
     yield chunk([choice({"role": "assistant", "content": ""})])
 
-    async for delta in chunks:
-        yield chunk([choice({"content": delta})])
+    splitter = ToolCallSplitter(tools) if tools else None
+    max_calls = None if request.parallel_tool_calls else 1
+    calls = 0
 
-    yield chunk([choice({}, chat_finish_reason(request, stats))])
+    def deltas(items) -> list[dict[str, Any]]:
+        nonlocal calls
+        out = []
+        for item in items:
+            if isinstance(item, str):
+                out.append({"content": item})
+            elif max_calls is None or calls < max_calls:
+                # Each call is sent whole, in one delta; clients join argument fragments either way.
+                out.append({"tool_calls": [item.to_openai(index=calls)]})
+                calls += 1
+        return out
+
+    async for text in chunks:
+        for delta in deltas(splitter.feed(text) if splitter else [text]):
+            yield chunk([choice(delta)])
+
+    for delta in deltas(splitter.close() if splitter else []):
+        yield chunk([choice(delta)])
+
+    finish_reason = "tool_calls" if calls else chat_finish_reason(request, stats)
+    yield chunk([choice({}, finish_reason)])
 
     if request.stream_options and request.stream_options.include_usage:
         yield chunk([], usage=chat_usage(stats))
@@ -468,14 +645,18 @@ async def stream_chat_chunks(
 
 
 @app.get("/health")
-async def health(active_model: ActiveModelDep):
+async def health(active_model: ActiveModelDep, speech_model: SpeechModelDep):
+    def describe(slot: ActiveModel) -> dict[str, Any]:
+        return {
+            "active": slot.name,
+            "busy": slot.lock.locked(),
+            "waiting_requests": slot.waiting_requests,
+        }
+
     return {
         "status": "ok",
-        "model": {
-            "active": active_model.name,
-            "busy": active_model.lock.locked(),
-            "waiting_requests": active_model.waiting_requests,
-        },
+        "model": describe(active_model),
+        "speech": describe(speech_model),
     }
 
 
@@ -536,7 +717,16 @@ async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
 async def chat_completions(
     request: ChatCompletionsRequest, active_model: ActiveModelDep
 ):
+    # Validate before fetching images or loading a model, so bad requests fail fast.
+    tools = active_tools(request)
+    schema = output_schema(request)
+    if tools:
+        # A JSON constraint would make tool-call markup impossible to emit; tools take precedence.
+        schema = None
+
     messages, image_urls = chat_to_messages(request)
+    if schema is not None:
+        messages = with_format_instruction(messages, schema)
     images = await fetch_images(image_urls)
 
     stats = GenerationStats()
@@ -549,20 +739,33 @@ async def chat_completions(
         messages=messages,
         images=images,
         stats=stats,
+        tools=tools,
+        schema=schema,
     )
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
 
     if request.stream:
         return StreamingResponse(
             stream_chat_chunks(
-                chunks=chunks, stats=stats, request=request, completion_id=completion_id
+                chunks=chunks,
+                stats=stats,
+                request=request,
+                completion_id=completion_id,
+                tools=tools,
             ),
             media_type="text/event-stream",
         )
 
     text = "".join([chunk async for chunk in chunks])
+    content, tool_calls = split_tool_calls(text, tools) if tools else (text, [])
+    if not request.parallel_tool_calls:
+        tool_calls = tool_calls[:1]
     return chat_completion_object(
-        request=request, completion_id=completion_id, text=text, stats=stats
+        request=request,
+        completion_id=completion_id,
+        text=content,
+        stats=stats,
+        tool_calls=tool_calls,
     )
 
 
@@ -571,6 +774,14 @@ async def images_generations(
     request: ImageGenerationRequest, active_model: ActiveModelDep
 ):
     return await run_mflux(active_model, request, "generate")
+
+
+@app.post("/v1/audio/speech")
+async def audio_speech(request: SpeechRequest, speech_model: SpeechModelDep):
+    media_type = check_format(request)
+    return Response(
+        content=await run_speech(speech_model, request), media_type=media_type
+    )
 
 
 def decode_upload(index: int, filename: str | None, data: bytes) -> Image.Image:

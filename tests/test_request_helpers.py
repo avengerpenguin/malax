@@ -155,6 +155,33 @@ def test_responses_string_input():
     assert (messages, images) == ([{"role": "user", "content": "hi"}], [])
 
 
+def test_chat_messages_keep_tool_calls_and_results():
+    request = ChatCompletionsRequest(
+        model="-",
+        messages=[
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "Paris"}',
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
+        ],
+    )
+    messages, _ = chat_to_messages(request)
+    # Chat templates expect arguments as a dict, not the JSON string OpenAI sends.
+    assert messages[0]["tool_calls"][0]["function"]["arguments"] == {"city": "Paris"}
+    assert messages[1] == {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"}
+
+
 # ---------- stats ----------
 
 
