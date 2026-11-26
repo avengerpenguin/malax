@@ -5,8 +5,10 @@ from PIL import Image
 from malax.mflux_runner import (
     MFLUX_CONFIG_BY_REPO,
     ImageEditRequest,
+    ImageGenerationRequest,
     expand_image_model,
     models_for_repo,
+    resolve_image_model,
 )
 from malax.server import (
     ChatCompletionsRequest,
@@ -67,6 +69,31 @@ def test_bare_names_and_repo_ids_expand(name):
 @pytest.mark.parametrize("name", [FLUX_EDIT, "someone/custom-lora-merge", "nonsense"])
 def test_other_names_pass_through(name):
     assert expand_image_model(name, "generate") == name
+
+
+def test_custom_repo_infers_family_from_name():
+    request = resolve_image_model(
+        ImageGenerationRequest(
+            model="filipstrand/Z-Image-Turbo-mflux-4bit", prompt="-"
+        ),
+        "generate",
+    )
+    assert request.model == "z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit"
+    assert request.base_model == "z_image_turbo"
+
+
+def test_custom_repo_with_explicit_base_model():
+    assert (
+        expand_image_model("someone/my-merge", "generate", base_model="z-image-turbo")
+        == "z_image.ZImage/someone/my-merge"
+    )
+
+
+def test_custom_local_path():
+    assert (
+        expand_image_model("/models/z-image-turbo-4bit", "generate")
+        == "z_image.ZImage//models/z-image-turbo-4bit"
+    )
 
 
 def test_models_for_repo():

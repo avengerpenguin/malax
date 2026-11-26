@@ -41,7 +41,7 @@ def test_image_create(client):
 
 def test_image_create_zimage(client):
     result = client.images.generate(
-        model="z_image.ZImage/z_image_turbo",
+        model="z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit",
         prompt=OTTER_PROMPT,
         size=SIZE,
         extra_body={
@@ -53,6 +53,19 @@ def test_image_create_zimage(client):
         },
     )
     save(result, "otter_zimage.png")
+
+
+def test_image_create_zimage_pre_quantized(client):
+    result = client.images.generate(
+        model="z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit",
+        prompt=OTTER_PROMPT,
+        size=SIZE,
+        extra_body={
+            "seed": SEED,
+            "steps": 4,
+        },
+    )
+    save(result, "otter_zimage_4bit.png")
 
 
 def test_image_edit(client):
@@ -78,7 +91,7 @@ def test_image_edit(client):
 def test_image_edit_zimage(client):
     with open(HERE / "car.png", "rb") as car:
         result = client.images.edit(
-            model="z_image.ZImage/z_image_turbo",
+            model="z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit",
             image=[car],
             prompt="A watercolour painting of a car",
             size=SIZE,
@@ -90,7 +103,7 @@ def test_image_edit_zimage(client):
 def test_image_edit_rejects_non_image(client):
     with pytest.raises(openai.BadRequestError):
         client.images.edit(
-            model="z_image.ZImage/z_image_turbo",
+            model="z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit",
             image=("notes.txt", b"not an image", "text/plain"),
             prompt="anything",
         )

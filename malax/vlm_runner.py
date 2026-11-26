@@ -145,6 +145,11 @@ async def stream_mlx_generate(
                 json_logits_processors, processor, schema
             )
 
+        print(
+            f"[{model_name}] starting prompt prefill/generation",
+            flush=True,
+        )
+
         chunks = stream_generate(
             model,
             processor,
@@ -153,6 +158,7 @@ async def stream_mlx_generate(
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
+            verbose=True,
             **extra,
         )
 

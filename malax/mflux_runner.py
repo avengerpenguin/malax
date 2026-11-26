@@ -121,13 +121,75 @@ def mflux_classes(config: str) -> dict[ImageTask, str]:
     return MFLUX_CLASSES[max(matches, key=len)] if matches else {}
 
 
-def expand_image_model(name: str, task: ImageTask) -> str:
-    """Turn a bare config name or repo id into '<module>.<Class>/<config>'; leave anything else alone."""
-    config = config_name(MFLUX_CONFIG_BY_REPO.get(name, name))
-    if config not in MFLUX_CONFIG_NAMES:
+def is_known_config(name: str) -> bool:
+    """A ModelConfig name, mflux alias or built-in repo id."""
+    return config_name(MFLUX_CONFIG_BY_REPO.get(name, name)) in MFLUX_CONFIG_NAMES
+
+
+def is_class_path(name: str) -> bool:
+    """Already in '<module>.<Class>/<config or repo>' form."""
+    module, _, cls = name.partition("/")[0].rpartition(".")
+    return bool(module) and cls[:1].isupper()
+
+
+def infer_base_config(name: str, task: ImageTask | None = None) -> str | None:
+    """Guess the family of a custom repo or path from its name, e.g. '.../Z-Image-Turbo-mflux-4bit' -> 'z_image_turbo'.
+
+    Only families we have classes for are considered; the longest matching config name wins.
+    """
+    normalized = name.lower().replace("-", "_")
+    matches = [
+        config
+        for config in MFLUX_CONFIG_NAMES
+        if config.lower().replace("-", "_") in normalized
+        and (task in mflux_classes(config) if task else mflux_classes(config))
+    ]
+    return max(matches, key=len) if matches else None
+
+
+def mflux_alias(name: str) -> str | None:
+    """The AVAILABLE_MODELS alias ModelConfig.from_name expects, for a config name, alias or repo id."""
+    normalized = name.replace("_", "-").lower()
+    for alias, config in AVAILABLE_MODELS.items():
+        if normalized == alias.replace("_", "-").lower() or name == config.model_name:
+            return alias
+    return None
+
+
+def expand_image_model(
+    name: str, task: ImageTask, base_model: str | None = None
+) -> str:
+    """Turn a bare config name, repo id or custom repo/path into '<module>.<Class>/<config or repo>'.
+
+    Custom repos (e.g. pre-quantized weights) take their class from base_model, or from a family
+    name found in the repo name. Anything unrecognised is left alone.
+    """
+    if is_known_config(name):
+        config = config_name(MFLUX_CONFIG_BY_REPO.get(name, name))
+        class_path = mflux_classes(config).get(task)
+        return f"{class_path}/{config}" if class_path else name
+    if is_class_path(name):
         return name
-    class_path = mflux_classes(config).get(task)
-    return f"{class_path}/{config}" if class_path else name
+    base = (
+        config_name(MFLUX_CONFIG_BY_REPO.get(base_model, base_model))
+        if base_model
+        else infer_base_config(name, task)
+    )
+    class_path = mflux_classes(base).get(task) if base else None
+    return f"{class_path}/{name}" if class_path else name
+
+
+def resolve_image_model(
+    request: ImageGenerationRequest, task: ImageTask
+) -> ImageGenerationRequest:
+    """Expand the model id and, for custom repos, fill in base_model so mflux knows the architecture."""
+    model = expand_image_model(request.model, task, request.base_model)
+    update: dict[str, Any] = {"model": model}
+    if request.base_model is None and is_class_path(model):
+        config_ref = model.partition("/")[2]
+        if not is_known_config(config_ref):
+            update["base_model"] = infer_base_config(config_ref)
+    return request.model_copy(update=update)
 
 
 @dataclass(frozen=True)
@@ -207,16 +269,19 @@ def mflux_loader(request: ImageGenerationRequest) -> tuple[type, Callable[[], An
         kwargs["model_config"] = factory()
     else:
         # A HF repo id or local path: infer the architecture, take the weights from the repo.
+        base_model = request.base_model and (
+            mflux_alias(request.base_model) or request.base_model
+        )
         try:
             kwargs["model_config"] = ModelConfig.from_name(
-                config_ref, base_model=request.base_model
+                config_ref, base_model=base_model
             )
         except Exception as e:
             raise HTTPException(
                 status_code=400,
                 detail={
                     "message": f"Unknown ModelConfig, repo or path '{config_ref}': {e}",
-                    "hint": "For third-party repos, set base_model in extra_body, e.g. 'flux2-klein-4b'",
+                    "hint": "For third-party repos, set base_model in extra_body, e.g. 'flux2-klein-4b' or 'z-image-turbo'",
                     "available": model_config_names(),
                 },
             )
@@ -343,9 +408,7 @@ async def run_mflux(
 ) -> dict[str, Any]:
     """Load the requested mflux model and generate images; shared by generations and edits."""
     images = images or []
-    request = request.model_copy(
-        update={"model": expand_image_model(request.model, task)}
-    )
+    request = resolve_image_model(request, task)
     model_class, loader = mflux_loader(request)
     inputs = image_inputs(request, model_class, images)
     size = request.size_kwargs(images[0] if images else None)
