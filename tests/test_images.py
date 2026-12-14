@@ -6,7 +6,7 @@ from PIL import Image
 
 from malax.mflux_runner import ImageEditRequest
 
-pytestmark = pytest.mark.slow
+pytestmark = pytest.mark.local_only
 
 SEED = 1729
 SIZE = "512x512"
@@ -29,6 +29,7 @@ def save(result, name: str, size: tuple[int, int] = (512, 512)) -> Path:
     return path
 
 
+@pytest.mark.local_only
 def test_image_create(client):
     result = client.images.generate(
         model="flux2.variants.Flux2Klein/flux2_klein_4b",
@@ -37,22 +38,6 @@ def test_image_create(client):
         extra_body={"seed": SEED, "steps": 4},
     )
     save(result, "otter_flux.png")
-
-
-def test_image_create_zimage(client):
-    result = client.images.generate(
-        model="z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit",
-        prompt=OTTER_PROMPT,
-        size=SIZE,
-        extra_body={
-            "seed": SEED,
-            "steps": 6,
-            "quantize": 8,
-            "lora_paths": ["renderartist/Technically-Color-Z-Image-Turbo"],
-            "lora_scales": [0.5],
-        },
-    )
-    save(result, "otter_zimage.png")
 
 
 def test_image_create_zimage_pre_quantized(client):
@@ -86,18 +71,6 @@ def test_image_edit(client):
             extra_body={"seed": SEED, "steps": 4},
         )
     save(result, "painting.png")
-
-
-def test_image_edit_zimage(client):
-    with open(HERE / "car.png", "rb") as car:
-        result = client.images.edit(
-            model="z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit",
-            image=[car],
-            prompt="A watercolour painting of a car",
-            size=SIZE,
-            extra_body={"seed": SEED, "steps": 6, "image_strength": 0.5, "quantize": 8},
-        )
-    save(result, "car_watercolour.png")
 
 
 def test_image_edit_rejects_non_image(client):

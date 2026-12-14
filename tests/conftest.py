@@ -1,5 +1,7 @@
 import base64
+import gc
 from pathlib import Path
+import mlx.core as mx
 
 import pytest
 from openai import OpenAI
@@ -8,6 +10,7 @@ from fastapi.testclient import TestClient
 from dataclasses import dataclass
 
 MODEL = "mlx-community/Qwen3.5-4B-MLX-4bit"
+DEFAULT_MAX_TOKENS = 4096
 HERE = Path(__file__).parent
 
 
@@ -62,10 +65,10 @@ class ResponsesAPI:
         model=MODEL,
         system=None,
         image_url=None,
-        max_tokens=None,
+        max_tokens=DEFAULT_MAX_TOKENS,
         **sampling,
     ) -> Result:
-        kwargs = {"max_output_tokens": max_tokens} if max_tokens else {}
+        kwargs = {"max_output_tokens": max_tokens} if max_tokens is not None else {}
         r = self.client.responses.create(
             model=model,
             instructions=system,
@@ -75,9 +78,16 @@ class ResponsesAPI:
         )
         return Result(text=r.output_text, truncated=r.status == "incomplete")
 
-    def stream(self, *, user) -> str:
+    def stream(
+        self, *, user, model=MODEL, max_tokens=DEFAULT_MAX_TOKENS, **sampling
+    ) -> str:
+        kwargs = {"max_output_tokens": max_tokens} if max_tokens is not None else {}
         events = self.client.responses.create(
-            model=MODEL, input=[{"role": "user", "content": user}], stream=True
+            model=model,
+            input=[{"role": "user", "content": user}],
+            stream=True,
+            **kwargs,
+            **sampling,
         )
         return "".join(
             e.delta for e in events if e.type == "response.output_text.delta"
@@ -107,10 +117,10 @@ class ChatCompletionsAPI:
         model=MODEL,
         system=None,
         image_url=None,
-        max_tokens=None,
+        max_tokens=DEFAULT_MAX_TOKENS,
         **sampling,
     ) -> Result:
-        kwargs = {"max_tokens": max_tokens} if max_tokens else {}
+        kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
         c = self.client.chat.completions.create(
             model=model,
             messages=self._messages(user, system, image_url),
@@ -122,9 +132,16 @@ class ChatCompletionsAPI:
             text=choice.message.content, truncated=choice.finish_reason == "length"
         )
 
-    def stream(self, *, user) -> str:
+    def stream(
+        self, *, user, model=MODEL, max_tokens=DEFAULT_MAX_TOKENS, **sampling
+    ) -> str:
+        kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
         chunks = self.client.chat.completions.create(
-            model=MODEL, messages=self._messages(user, None, None), stream=True
+            model=model,
+            messages=self._messages(user, None, None),
+            stream=True,
+            **kwargs,
+            **sampling,
         )
         return "".join(
             ch.choices[0].delta.content
@@ -136,3 +153,24 @@ class ChatCompletionsAPI:
 @pytest.fixture(params=[ResponsesAPI, ChatCompletionsAPI], ids=["responses", "chat"])
 def api(request, client):
     return request.param(client)
+
+
+@pytest.fixture(
+    params=[
+        # Thinking switched off in template, </think> in prompt
+        "mlx-community/Qwen3.5-0.8B-MLX-4bit",
+        # Writes <think> tag itself
+        "mlx-community/DeepSeek-R1-Distill-Qwen-1.5B-4bit",
+        # Doesn't think
+        "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+    ]
+)
+def model(request):
+    return request.param
+
+
+@pytest.fixture(autouse=True)
+def cleanup_mlx_memory():
+    yield
+    gc.collect()
+    mx.clear_cache()

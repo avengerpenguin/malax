@@ -1,15 +1,20 @@
+import os
 import wave
+import pytest
 from pathlib import Path
 
-TTS_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit"
-# TODO: Remove this when I've heard the results and favour Kokoro for tests when this working
-PROD_MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
+
+@pytest.fixture
+def tts_model():
+    if os.getenv("CI") == "true":
+        return "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit"
+    return "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
 
 
-def test_speech_returns_wav(client):
+def test_speech_returns_wav(client, tts_model):
     speech_file_path = Path(__file__).parent / "speech.wav"
     with client.audio.speech.with_streaming_response.create(
-        model=TTS_MODEL,
+        model=tts_model,
         voice="serena",
         input="The quick brown fox jumped over the lazy dog.",
         response_format="wav",
@@ -20,10 +25,10 @@ def test_speech_returns_wav(client):
         assert wav.getnframes() > 0
 
 
-def test_speech_returns_wav_better_model(client):
+def test_speech_returns_wav_better_model(client, tts_model):
     speech_file_path = Path(__file__).parent / "speech_prod.wav"
     with client.audio.speech.with_streaming_response.create(
-        model=PROD_MODEL,
+        model=tts_model,
         voice="serena",
         input="The quick brown fox jumped over the lazy dog.",
         response_format="wav",

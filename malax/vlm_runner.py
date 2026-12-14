@@ -14,6 +14,77 @@ from PIL import Image
 
 from malax.mlx_runtime import ActiveModel
 
+# Inline reasoning delimiters used by models (e.g. Qwen3.x) without a separate reasoning channel.
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
+
+
+@dataclass(frozen=True)
+class Delta:
+    """A piece of generated text, tagged as either reasoning or answer."""
+
+    text: str
+    reasoning: bool = False
+
+
+def _partial_tag(text: str, tag: str) -> int:
+    """Length of the longest suffix of `text` that is a proper prefix of `tag`."""
+    for size in range(min(len(text), len(tag) - 1), 0, -1):
+        if text.endswith(tag[:size]):
+            return size
+    return 0
+
+
+class ThinkSplitter:
+    """Split streamed text into reasoning and answer, dropping the think tags themselves.
+
+    Works on a buffer rather than single chunks, so a tag split across chunks is still found.
+    Whitespace at the start of each section is trimmed, since templates pad around the tags.
+    """
+
+    def __init__(self, in_reasoning: bool):
+        self.in_reasoning = in_reasoning
+        self.pending = ""
+        self.trim = True
+
+    def feed(self, text: str) -> list[Delta]:
+        self.pending += text
+        out: list[Delta] = []
+
+        while True:
+            tag = THINK_CLOSE if self.in_reasoning else THINK_OPEN
+            found = self.pending.find(tag)
+            if found == -1:
+                break
+            self._emit(out, self.pending[:found])
+            self.pending = self.pending[found + len(tag) :]
+            self.in_reasoning = not self.in_reasoning
+            self.trim = True
+
+        # Hold back a tail that could be the start of the next tag.
+        keep = _partial_tag(self.pending, tag)
+        self._emit(out, self.pending[: len(self.pending) - keep])
+        self.pending = self.pending[len(self.pending) - keep :]
+        return out
+
+    def close(self) -> list[Delta]:
+        out: list[Delta] = []
+        self._emit(out, self.pending)
+        self.pending = ""
+        return out
+
+    def _emit(self, out: list[Delta], text: str) -> None:
+        if self.trim:
+            text = text.lstrip()
+        if text:
+            self.trim = False
+            out.append(Delta(text, self.in_reasoning))
+
+
+def starts_in_reasoning(prompt: str) -> bool:
+    """Thinking templates open the think block in the prompt, so generation starts mid-reasoning."""
+    return prompt.rstrip().endswith(THINK_OPEN)
+
 
 @dataclass
 class GenerationStats:
@@ -58,7 +129,9 @@ def render_prompt(
     tools: list[dict[str, Any]] | None,
 ) -> str:
     if not uses_tools(messages, tools):
-        return apply_chat_template(processor, config, messages, num_images=num_images)
+        return apply_chat_template(
+            processor, config, messages, num_images=num_images, enable_thinking=False
+        )
 
     # Use the HF template directly, so the tool list and tool-call history are rendered
     # in the model's own syntax rather than relying on mlx_vlm to pass them through.
@@ -68,6 +141,7 @@ def render_prompt(
         tools=tools or None,
         tokenize=False,
         add_generation_prompt=True,
+        enable_thinking=False,
     )
 
 
@@ -123,8 +197,8 @@ async def stream_mlx_generate(
     stats: GenerationStats,
     tools: list[dict[str, Any]] | None = None,
     schema: dict[str, Any] | None = None,
-) -> AsyncIterator[str]:
-    """Stream text deltas; `stats` is filled in as generation goes, and is final once the stream ends."""
+) -> AsyncIterator[Delta]:
+    """Stream tagged text deltas; `stats` is filled in as generation goes, and is final once the stream ends."""
     async with active_model.session():
         try:
             model, processor, config = await active_model.load(
@@ -137,6 +211,10 @@ async def stream_mlx_generate(
                 detail=f"Model '{model_name}' not found on Hugging Face or in the local cache",
             )
         prompt = render_prompt(processor, config, messages, len(images), tools)
+        # A JSON grammar forbids think tags, so constrained output is always answer.
+        splitter = (
+            ThinkSplitter(starts_in_reasoning(prompt)) if schema is None else None
+        )
 
         extra: dict[str, Any] = {}
         if schema is not None:
@@ -174,4 +252,10 @@ async def stream_mlx_generate(
                 getattr(chunk, "finish_reason", None) or stats.finish_reason
             )
             if chunk.text:
-                yield chunk.text
+                for delta in (
+                    splitter.feed(chunk.text) if splitter else [Delta(chunk.text)]
+                ):
+                    yield delta
+
+        for delta in splitter.close() if splitter else []:
+            yield delta

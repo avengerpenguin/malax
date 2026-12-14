@@ -2,7 +2,8 @@ import pytest
 
 from conftest import MODEL
 
-ZIMAGE = "z_image.ZImage/z_image_turbo"
+
+ZIMAGE = "z_image.ZImage/filipstrand/Z-Image-Turbo-mflux-4bit"
 
 
 def test_list_models(client):

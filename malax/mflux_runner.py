@@ -204,9 +204,14 @@ def models_for_repo(repo_id: str) -> list[MfluxModel]:
     """Image models servable from a Hugging Face repo; empty if mflux can't run it."""
     config = MFLUX_CONFIG_BY_REPO.get(repo_id)
     if config is None:
+        config = infer_base_config(repo_id)
+        model_ref = repo_id
+    else:
+        model_ref = config
+    if config is None:
         return []
     return [
-        MfluxModel(id=f"{class_path}/{config}", task=task)
+        MfluxModel(id=f"{class_path}/{model_ref}", task=task)
         for task, class_path in mflux_classes(config).items()
     ]
 

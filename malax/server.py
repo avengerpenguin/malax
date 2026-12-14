@@ -34,7 +34,7 @@ from malax.mflux_runner import (
 )
 from malax.mlx_runtime import ActiveModel
 from malax.tts_runner import SpeechRequest, check_format, run_speech
-from malax.vlm_runner import GenerationStats, stream_mlx_generate
+from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
 from malax.tool_calls import ToolCallSplitter, split_tool_calls, ParsedToolCall
 
 USER_AGENT = os.getenv("HTTP_USER_AGENT", "malax/0.1 (local ML gateway)")
@@ -457,12 +457,23 @@ async def fetch_images(urls: list[str]) -> list[Image.Image]:
     )
 
 
+async def collect(chunks: AsyncIterator[Delta]) -> tuple[str, str]:
+    """Drain a stream into (answer, reasoning)."""
+    text: list[str] = []
+    reasoning: list[str] = []
+    async for delta in chunks:
+        (reasoning if delta.reasoning else text).append(delta.text)
+    return "".join(text), "".join(reasoning)
+
+
 def response_object(
     *,
     request: ResponsesRequest,
     response_id: str,
     message_id: str,
+    reasoning_id: str,
     text: str | None,
+    reasoning: str = "",
     truncated: bool = False,
 ) -> dict[str, Any]:
     if text is None:
@@ -473,6 +484,16 @@ def response_object(
         status = "completed"
 
     output = []
+    if reasoning:
+        output.append(
+            {
+                "type": "reasoning",
+                "id": reasoning_id,
+                "status": status,
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": reasoning}],
+            }
+        )
     if text is not None:
         output.append(
             {
@@ -500,11 +521,12 @@ def response_object(
 
 async def stream_response_events(
     *,
-    chunks: AsyncIterator[str],
+    chunks: AsyncIterator[Delta],
     stats: GenerationStats,
     request: ResponsesRequest,
     response_id: str,
     message_id: str,
+    reasoning_id: str,
 ) -> AsyncIterator[str]:
     sequence = itertools.count()
 
@@ -512,26 +534,46 @@ async def stream_response_events(
         payload = {"type": type_, "sequence_number": next(sequence), **fields}
         return f"event: {type_}\ndata: {json.dumps(payload)}\n\n"
 
-    ids = {"request": request, "response_id": response_id, "message_id": message_id}
+    ids = {
+        "request": request,
+        "response_id": response_id,
+        "message_id": message_id,
+        "reasoning_id": reasoning_id,
+    }
 
     yield event("response.created", response=response_object(**ids, text=None))
 
     text = ""
+    reasoning = ""
     async for delta in chunks:
-        text += delta
+        if delta.reasoning:
+            reasoning += delta.text
+            yield event(
+                "response.reasoning_text.delta",
+                item_id=reasoning_id,
+                output_index=0,
+                content_index=0,
+                delta=delta.text,
+            )
+            continue
+
+        text += delta.text
         yield event(
             "response.output_text.delta",
             item_id=message_id,
-            output_index=0,
+            # The reasoning item, when present, comes first in the output list.
+            output_index=1 if reasoning else 0,
             content_index=0,
-            delta=delta,
+            delta=delta.text,
             logprobs=[],
         )
 
     truncated = stats.truncated(request.max_output_tokens)
     yield event(
         "response.incomplete" if truncated else "response.completed",
-        response=response_object(**ids, text=text, truncated=truncated),
+        response=response_object(
+            **ids, text=text, reasoning=reasoning, truncated=truncated
+        ),
     )
 
 
@@ -554,8 +596,12 @@ def chat_completion_object(
     text: str,
     stats: GenerationStats,
     tool_calls: list[ParsedToolCall] = (),
+    reasoning: str = "",
 ) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": text}
+    if reasoning:
+        # The de facto field for OpenAI-compatible servers (vLLM, DeepSeek, LiteLLM).
+        message["reasoning_content"] = reasoning
     if tool_calls:
         message["content"] = text or None
         message["tool_calls"] = [call.to_openai() for call in tool_calls]
@@ -581,7 +627,7 @@ def chat_completion_object(
 
 async def stream_chat_chunks(
     *,
-    chunks: AsyncIterator[str],
+    chunks: AsyncIterator[Delta],
     stats: GenerationStats,
     request: ChatCompletionsRequest,
     completion_id: str,
@@ -628,12 +674,16 @@ async def stream_chat_chunks(
                 calls += 1
         return out
 
-    async for text in chunks:
-        for delta in deltas(splitter.feed(text) if splitter else [text]):
-            yield chunk([choice(delta)])
+    async for delta in chunks:
+        if delta.reasoning:
+            yield chunk([choice({"reasoning_content": delta.text})])
+            continue
+        # Only answer text can hold tool calls; reasoning often mentions them in passing.
+        for item in deltas(splitter.feed(delta.text) if splitter else [delta.text]):
+            yield chunk([choice(item)])
 
-    for delta in deltas(splitter.close() if splitter else []):
-        yield chunk([choice(delta)])
+    for item in deltas(splitter.close() if splitter else []):
+        yield chunk([choice(item)])
 
     finish_reason = "tool_calls" if calls else chat_finish_reason(request, stats)
     yield chunk([choice({}, finish_reason)])
@@ -700,6 +750,7 @@ async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
         "request": request,
         "response_id": f"resp_{uuid.uuid4().hex}",
         "message_id": f"msg_{uuid.uuid4().hex}",
+        "reasoning_id": f"rs_{uuid.uuid4().hex}",
     }
 
     if request.stream:
@@ -708,9 +759,9 @@ async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
             media_type="text/event-stream",
         )
 
-    text = "".join([chunk async for chunk in chunks])
+    text, reasoning = await collect(chunks)
     truncated = stats.truncated(request.max_output_tokens)
-    return response_object(**ids, text=text, truncated=truncated)
+    return response_object(**ids, text=text, reasoning=reasoning, truncated=truncated)
 
 
 @app.post("/v1/chat/completions")
@@ -756,7 +807,7 @@ async def chat_completions(
             media_type="text/event-stream",
         )
 
-    text = "".join([chunk async for chunk in chunks])
+    text, reasoning = await collect(chunks)
     content, tool_calls = split_tool_calls(text, tools) if tools else (text, [])
     if not request.parallel_tool_calls:
         tool_calls = tool_calls[:1]
@@ -766,6 +817,7 @@ async def chat_completions(
         text=content,
         stats=stats,
         tool_calls=tool_calls,
+        reasoning=reasoning,
     )
 
 

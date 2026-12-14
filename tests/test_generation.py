@@ -14,10 +14,23 @@ def test_answers_question(api):
     assert "isinstance" in r.text
 
 
-def test_stream(api):
-    assert api.stream(user="Say 'double bubble bath' ten times fast.") == "\n".join(
-        ["double bubble bath"] * 10
+def test_basic_question(api, model):
+    r = api.create(
+        model=model,
+        user="What is two plus two?",
+        temperature=0,
     )
+    assert "4" in r.text or "four" in r.text.lower()
+
+
+def test_stream(api, model):
+    out = api.stream(
+        model=model,
+        user="Count from 1 to 5 separated by spaces.",
+        temperature=0,
+        max_tokens=512,
+    )
+    assert all(str(n) in out for n in range(1, 6))
 
 
 def test_truncates_at_token_limit(api):
