@@ -25,7 +25,6 @@ from pydantic import BaseModel, Field, model_validator
 
 from malax.mlx_runtime import ActiveModel
 
-
 SIZE_PATTERN = r"^(auto|\d+x\d+)$"
 
 # Request fields baked in when the model is constructed; changing any of them means a reload.
@@ -202,22 +201,15 @@ class MfluxModel:
 
 def models_for_repo(repo_id: str) -> list[MfluxModel]:
     """Image models servable from a Hugging Face repo; empty if mflux can't run it."""
-    config = MFLUX_CONFIG_BY_REPO.get(repo_id)
-    if config is None:
-        config = infer_base_config(repo_id)
-        model_ref = repo_id
-    else:
-        model_ref = config
+    model_ref = MFLUX_CONFIG_BY_REPO.get(repo_id)
+    config = model_ref or infer_base_config(repo_id)
     if config is None:
         return []
+    model_ref = model_ref or repo_id
     return [
         MfluxModel(id=f"{class_path}/{model_ref}", task=task)
         for task, class_path in mflux_classes(config).items()
     ]
-
-
-def model_config_names() -> list[str]:
-    return sorted(MFLUX_CONFIG_NAMES)
 
 
 def prepare_lora_path(spec: str) -> str:
@@ -281,13 +273,13 @@ def mflux_loader(request: ImageGenerationRequest) -> tuple[type, Callable[[], An
             kwargs["model_config"] = ModelConfig.from_name(
                 config_ref, base_model=base_model
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - translate config lookup failures to HTTP 400.
             raise HTTPException(
                 status_code=400,
                 detail={
                     "message": f"Unknown ModelConfig, repo or path '{config_ref}': {e}",
                     "hint": "For third-party repos, set base_model in extra_body, e.g. 'flux2-klein-4b' or 'z-image-turbo'",
-                    "available": model_config_names(),
+                    "available": sorted(MFLUX_CONFIG_NAMES),
                 },
             )
         kwargs["model_path"] = config_ref
@@ -432,7 +424,7 @@ async def run_mflux(
             images_b64 = await active_model.run(
                 generate_images_sync, model, request, size, **inputs
             )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - translate backend failures to HTTP 500.
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 

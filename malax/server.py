@@ -16,12 +16,12 @@ from typing import Annotated, Any, Literal
 
 import mlx.core as mx
 import requests
-from PIL import Image
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from huggingface_hub import scan_cache_dir
 from huggingface_hub.utils import CacheNotFound
-from pydantic import BaseModel, ValidationError, ConfigDict, Field
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 
@@ -33,9 +33,9 @@ from malax.mflux_runner import (
     run_mflux,
 )
 from malax.mlx_runtime import ActiveModel
+from malax.tool_calls import ParsedToolCall, ToolCallSplitter, split_tool_calls
 from malax.tts_runner import SpeechRequest, check_format, run_speech
 from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
-from malax.tool_calls import ToolCallSplitter, split_tool_calls, ParsedToolCall
 
 USER_AGENT = os.getenv("HTTP_USER_AGENT", "malax/0.1 (local ML gateway)")
 # MLX keeps freed buffers for reuse; uncapped, that cache can be as big as the model itself.
@@ -57,17 +57,17 @@ class InputMessage(BaseModel):
     content: str | list[InputContent]
 
 
+DEFAULT_MAX_TOKENS = 512
+
+
 class ResponsesRequest(BaseModel):
     model: str
     input: str | list[InputMessage]
     instructions: str | None = None
-    max_output_tokens: int = 512
+    max_output_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float | None = None
     top_p: float | None = None
     stream: bool = False
-
-
-DEFAULT_MAX_TOKENS = 512
 
 
 class ChatImageURL(BaseModel):
@@ -168,7 +168,6 @@ async def lifespan(app: FastAPI):
     # Small enough to stay loaded beside a large chat or image model; the shared single-worker
     # executor still runs all MLX work one call at a time.
     speech_model = ActiveModel(executor)
-    app.state.mlx_executor = executor
     app.state.active_model = active_model
     app.state.speech_model = speech_model
     mx.set_cache_limit(int(MLX_CACHE_LIMIT_GB * 1024**3))
@@ -187,10 +186,6 @@ app = FastAPI(
 )
 
 
-def get_mlx_executor(request: Request) -> ThreadPoolExecutor:
-    return request.app.state.mlx_executor
-
-
 def get_active_model(request: Request) -> ActiveModel:
     return request.app.state.active_model
 
@@ -199,13 +194,8 @@ def get_speech_model(request: Request) -> ActiveModel:
     return request.app.state.speech_model
 
 
-MlxExecutorDep = Annotated[ThreadPoolExecutor, Depends(get_mlx_executor)]
 ActiveModelDep = Annotated[ActiveModel, Depends(get_active_model)]
 SpeechModelDep = Annotated[ActiveModel, Depends(get_speech_model)]
-
-
-def now_unix() -> int:
-    return int(time.time())
 
 
 IMAGE_ENDPOINTS: dict[ImageTask, str] = {
@@ -286,6 +276,15 @@ def decode_data_uri(uri: str) -> bytes:
     return urllib.parse.unquote_to_bytes(payload)
 
 
+def decode_image(data: bytes, error: str) -> Image.Image:
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.load()
+    except Exception:  # noqa: BLE001 - convert image decoder failures to HTTP 400.
+        raise HTTPException(status_code=400, detail=error)
+    return image
+
+
 def fetch_image(url: str) -> Image.Image:
     """Load an input image from an http(s) URL or a base64 data URI, fully decoded in memory."""
     if url.startswith("data:"):
@@ -296,15 +295,7 @@ def fetch_image(url: str) -> Image.Image:
         response.raise_for_status()
         data = response.content
         source = url
-
-    try:
-        image = Image.open(io.BytesIO(data))
-        image.load()
-    except Exception:
-        raise HTTPException(
-            status_code=400, detail=f"Input image from {source} is not a readable image"
-        )
-    return image
+    return decode_image(data, f"Input image from {source} is not a readable image")
 
 
 def to_chat_messages(
@@ -397,11 +388,11 @@ def chat_to_messages(
 
 def active_tools(request: ChatCompletionsRequest) -> list[dict[str, Any]] | None:
     """The tools to show the model, after checking tool_choice against them."""
-    tools = [tool.model_dump(exclude_none=True) for tool in request.tools or []]
     choice = request.tool_choice
-
     if choice == "none":
         return None
+
+    tools = [tool.model_dump(exclude_none=True) for tool in request.tools or []]
     if choice == "required" and not tools:
         raise HTTPException(
             status_code=400, detail="tool_choice 'required' needs at least one tool"
@@ -508,7 +499,7 @@ def response_object(
     return {
         "id": response_id,
         "object": "response",
-        "created_at": now_unix(),
+        "created_at": int(time.time()),
         "status": status,
         "incomplete_details": {"reason": "max_output_tokens"} if truncated else None,
         "model": request.model,
@@ -598,18 +589,20 @@ def chat_completion_object(
     tool_calls: list[ParsedToolCall] = (),
     reasoning: str = "",
 ) -> dict[str, Any]:
-    message: dict[str, Any] = {"role": "assistant", "content": text}
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": (text or None) if tool_calls else text,
+    }
     if reasoning:
         # The de facto field for OpenAI-compatible servers (vLLM, DeepSeek, LiteLLM).
         message["reasoning_content"] = reasoning
     if tool_calls:
-        message["content"] = text or None
         message["tool_calls"] = [call.to_openai() for call in tool_calls]
 
     return {
         "id": completion_id,
         "object": "chat.completion",
-        "created": now_unix(),
+        "created": int(time.time()),
         "model": request.model,
         "choices": [
             {
@@ -633,63 +626,65 @@ async def stream_chat_chunks(
     completion_id: str,
     tools: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[str]:
-    created = now_unix()
+    created = int(time.time())
 
-    def chunk(choices: list[dict[str, Any]], **extra: Any) -> str:
+    def chunk(
+        delta: dict[str, Any] | None = None,
+        finish_reason: str | None = None,
+        **extra: Any,
+    ) -> str:
         payload = {
             "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": request.model,
-            "choices": choices,
+            "choices": []
+            if delta is None
+            else [
+                {
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": finish_reason,
+                    "logprobs": None,
+                }
+            ],
             **extra,
         }
         return f"data: {json.dumps(payload)}\n\n"
 
-    def choice(
-        delta: dict[str, Any], finish_reason: str | None = None
-    ) -> dict[str, Any]:
-        return {
-            "index": 0,
-            "delta": delta,
-            "finish_reason": finish_reason,
-            "logprobs": None,
-        }
-
-    yield chunk([choice({"role": "assistant", "content": ""})])
+    yield chunk({"role": "assistant", "content": ""})
 
     splitter = ToolCallSplitter(tools) if tools else None
     max_calls = None if request.parallel_tool_calls else 1
     calls = 0
 
-    def deltas(items) -> list[dict[str, Any]]:
+    def deltas(items):
         nonlocal calls
-        out = []
         for item in items:
             if isinstance(item, str):
-                out.append({"content": item})
+                yield {"content": item}
             elif max_calls is None or calls < max_calls:
                 # Each call is sent whole, in one delta; clients join argument fragments either way.
-                out.append({"tool_calls": [item.to_openai(index=calls)]})
+                call = item.to_openai(index=calls)
                 calls += 1
-        return out
+                yield {"tool_calls": [call]}
 
     async for delta in chunks:
         if delta.reasoning:
-            yield chunk([choice({"reasoning_content": delta.text})])
+            yield chunk({"reasoning_content": delta.text})
             continue
         # Only answer text can hold tool calls; reasoning often mentions them in passing.
         for item in deltas(splitter.feed(delta.text) if splitter else [delta.text]):
-            yield chunk([choice(item)])
+            yield chunk(item)
 
     for item in deltas(splitter.close() if splitter else []):
-        yield chunk([choice(item)])
+        yield chunk(item)
 
     finish_reason = "tool_calls" if calls else chat_finish_reason(request, stats)
-    yield chunk([choice({}, finish_reason)])
+    yield chunk({}, finish_reason)
 
     if request.stream_options and request.stream_options.include_usage:
-        yield chunk([], usage=chat_usage(stats))
+        yield chunk(usage=chat_usage(stats))
 
     yield "data: [DONE]\n\n"
 
@@ -838,15 +833,9 @@ async def audio_speech(request: SpeechRequest, speech_model: SpeechModelDep):
 
 def decode_upload(index: int, filename: str | None, data: bytes) -> Image.Image:
     """Fully decode in memory, so truncated or non-image uploads fail here rather than mid-generation."""
-    try:
-        image = Image.open(io.BytesIO(data))
-        image.load()
-    except Exception:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Upload {index} ('{filename}') is empty or not a readable image",
-        )
-    return image
+    return decode_image(
+        data, f"Upload {index} ('{filename}') is empty or not a readable image"
+    )
 
 
 @app.post("/v1/images/edits")
@@ -873,7 +862,7 @@ async def images_edits(http_request: Request, active_model: ActiveModelDep):
 
     # Multipart has no arrays; the SDK sends lists as repeated `key[]` fields.
     fields: dict[str, Any] = {}
-    for key in form.keys():
+    for key in form:
         if key in ("image", "image[]"):
             continue
         if key.endswith("[]"):

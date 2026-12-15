@@ -1,7 +1,6 @@
 """Text generation, with optional image inputs, via mlx-vlm."""
 
-import copy
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,38 +46,34 @@ class ThinkSplitter:
         self.pending = ""
         self.trim = True
 
-    def feed(self, text: str) -> list[Delta]:
+    def feed(self, text: str) -> Iterator[Delta]:
         self.pending += text
-        out: list[Delta] = []
 
         while True:
             tag = THINK_CLOSE if self.in_reasoning else THINK_OPEN
             found = self.pending.find(tag)
             if found == -1:
                 break
-            self._emit(out, self.pending[:found])
+            yield from self._emit(self.pending[:found])
             self.pending = self.pending[found + len(tag) :]
             self.in_reasoning = not self.in_reasoning
             self.trim = True
 
         # Hold back a tail that could be the start of the next tag.
         keep = _partial_tag(self.pending, tag)
-        self._emit(out, self.pending[: len(self.pending) - keep])
+        yield from self._emit(self.pending[: len(self.pending) - keep])
         self.pending = self.pending[len(self.pending) - keep :]
-        return out
 
-    def close(self) -> list[Delta]:
-        out: list[Delta] = []
-        self._emit(out, self.pending)
+    def close(self) -> Iterator[Delta]:
+        yield from self._emit(self.pending)
         self.pending = ""
-        return out
 
-    def _emit(self, out: list[Delta], text: str) -> None:
+    def _emit(self, text: str) -> Iterator[Delta]:
         if self.trim:
             text = text.lstrip()
         if text:
             self.trim = False
-            out.append(Delta(text, self.in_reasoning))
+            yield Delta(text, self.in_reasoning)
 
 
 def starts_in_reasoning(prompt: str) -> bool:
@@ -173,11 +168,7 @@ def json_logits_processors(processor: Any, schema: dict[str, Any]) -> list[Any]:
         from mlx_vlm.structured import build_json_schema_logits_processor
 
         tokenizer = getattr(processor, "tokenizer", processor)
-        return [
-            build_json_schema_logits_processor(
-                tokenizer, bound_integers(copy.deepcopy(schema))
-            )
-        ]
+        return [build_json_schema_logits_processor(tokenizer, bound_integers(schema))]
     except ImportError:
         raise HTTPException(
             status_code=501,

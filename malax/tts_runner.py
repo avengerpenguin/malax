@@ -104,10 +104,7 @@ def resample(audio: np.ndarray, rate: int, target: int) -> np.ndarray:
 def encode_audio(audio: np.ndarray, sample_rate: int, fmt: str) -> bytes:
     """Float samples in [-1, 1] to mono 16-bit little-endian PCM, raw or in a WAV container."""
     if fmt == "pcm":
-        audio, sample_rate = (
-            resample(audio, sample_rate, PCM_SAMPLE_RATE),
-            PCM_SAMPLE_RATE,
-        )
+        audio = resample(audio, sample_rate, PCM_SAMPLE_RATE)
     pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
     if fmt == "pcm":
         return pcm16

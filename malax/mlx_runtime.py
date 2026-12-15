@@ -11,16 +11,6 @@ from typing import Any
 import mlx.core as mx
 
 
-def configure_mlx(cache_limit_gb: float) -> None:
-    # MLX keeps freed buffers for reuse; uncapped, that cache can be as big as the model itself.
-    mx.set_cache_limit(int(cache_limit_gb * 1024**3))
-
-
-async def run_on_mlx_thread(executor: ThreadPoolExecutor, func, *args, **kwargs):
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(executor, lambda: func(*args, **kwargs))
-
-
 def clear_mlx_cache_sync():
     gc.collect()
     mx.clear_cache()
@@ -71,7 +61,7 @@ class ActiveModel:
                     await asyncio.shield(future)
                 except asyncio.CancelledError:
                     continue
-                except Exception:
+                except Exception:  # noqa: BLE001 - preserve cancellation while draining MLX work.
                     break
             raise
 
