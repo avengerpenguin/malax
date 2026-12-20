@@ -24,9 +24,9 @@ PERSON_SCHEMA = {
 EXTRACT = [{"role": "user", "content": "Ada Lovelace died in 1852, aged 36."}]
 
 
-def content(client, **kwargs) -> str:
+def content(client, model=MODEL, **kwargs) -> str:
     return (
-        client.chat.completions.create(model=MODEL, temperature=0, **kwargs)
+        client.chat.completions.create(model=model, temperature=0, **kwargs)
         .choices[0]
         .message.content
     )
@@ -89,11 +89,12 @@ def test_json_schema(client):
     assert "ada" in data["name"].lower() and data["age"] == 36
 
 
-def test_schema_holds_when_prompt_asks_otherwise(client):
+def test_schema_holds_when_prompt_asks_otherwise(client, model):
     # Proves enforcement rather than cooperation; only constrained decoding passes this.
     data = json.loads(
         content(
             client,
+            model,
             messages=[{"role": "user", "content": "Write a short poem about the sea."}],
             response_format={"type": "json_schema", "json_schema": PERSON_SCHEMA},
         )
@@ -101,22 +102,22 @@ def test_schema_holds_when_prompt_asks_otherwise(client):
     assert data.keys() == {"name", "age"} and isinstance(data["age"], int)
 
 
-def test_sdk_parse_with_pydantic_model(client):
+def test_sdk_parse_with_pydantic_model(client, model):
     # The SDK builds the strict schema itself, so this covers what real clients send.
     class Person(BaseModel):
         name: str
         age: int
 
     completion = client.chat.completions.parse(
-        model=MODEL, temperature=0, messages=EXTRACT, response_format=Person
+        model=model, temperature=0, messages=EXTRACT, response_format=Person
     )
     person = completion.choices[0].message.parsed
     assert person is not None and person.age == 36
 
 
-def test_stream_json_schema(client):
+def test_stream_json_schema(client, model):
     chunks = client.chat.completions.create(
-        model=MODEL,
+        model=model,
         temperature=0,
         messages=EXTRACT,
         response_format={"type": "json_schema", "json_schema": PERSON_SCHEMA},

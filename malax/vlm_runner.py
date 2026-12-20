@@ -1,9 +1,12 @@
 """Text generation, with optional image inputs, via mlx-vlm."""
 
-from collections.abc import AsyncIterator, Iterator
+import json
+from collections.abc import AsyncGenerator, Iterator
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakKeyDictionary
 
+from anyio import CancelScope
 from fastapi import HTTPException
 from huggingface_hub.errors import RepositoryNotFoundError
 from mlx_vlm import load, stream_generate
@@ -161,14 +164,27 @@ def bound_integers(node: Any) -> Any:
     return out
 
 
+# Keep the expensive vocabulary conversion only as long as its tokenizer lives.
+_guidance_tokenizers: WeakKeyDictionary = WeakKeyDictionary()
+
+
 def json_logits_processors(processor: Any, schema: dict[str, Any]) -> list[Any]:
     """Constrain decoding to JSON matching `schema`. Built per request, since it tracks the sequence."""
     try:
         # Imported here so the server still starts without llguidance installed.
-        from mlx_vlm.structured import build_json_schema_logits_processor
+        from llguidance import JsonCompiler
+        from llguidance.hf import from_tokenizer
+        from mlx_vlm.structured import LLGuidanceLogitsProcessor
 
         tokenizer = getattr(processor, "tokenizer", processor)
-        return [build_json_schema_logits_processor(tokenizer, bound_integers(schema))]
+        if (guidance_tokenizer := _guidance_tokenizers.get(tokenizer)) is None:
+            guidance_tokenizer = _guidance_tokenizers[tokenizer] = from_tokenizer(
+                tokenizer
+            )
+        grammar = JsonCompiler(separators=(", ", ": "), whitespace_pattern="").compile(
+            json.dumps(bound_integers(schema))
+        )
+        return [LLGuidanceLogitsProcessor(grammar, guidance_tokenizer)]
     except ImportError:
         raise HTTPException(
             status_code=501,
@@ -188,7 +204,7 @@ async def stream_mlx_generate(
     stats: GenerationStats,
     tools: list[dict[str, Any]] | None = None,
     schema: dict[str, Any] | None = None,
-) -> AsyncIterator[Delta]:
+) -> AsyncGenerator[Delta, None]:
     """Stream tagged text deltas; `stats` is filled in as generation goes, and is final once the stream ends."""
     async with active_model.session():
         try:
@@ -232,23 +248,27 @@ async def stream_mlx_generate(
             verbose=True,
             **extra,
         )
+        del model
 
         # Each step runs on the single MLX thread; the lock is held until the stream ends.
-        while (chunk := await active_model.run(next, chunks, None)) is not None:
-            # Not one chunk per token: mlx_vlm yields an extra result after the loop to flush the
-            # detokenizer, so trust its own running count instead of counting chunks.
-            stats.tokens = getattr(chunk, "generation_tokens", None) or stats.tokens
-            stats.prompt_tokens = (
-                getattr(chunk, "prompt_tokens", 0) or stats.prompt_tokens
-            )
-            stats.finish_reason = (
-                getattr(chunk, "finish_reason", None) or stats.finish_reason
-            )
-            if chunk.text:
-                for delta in (
-                    splitter.feed(chunk.text) if splitter else [Delta(chunk.text)]
-                ):
-                    yield delta
+        try:
+            while (chunk := await active_model.run(next, chunks, None)) is not None:
+                # mlx_vlm yields an extra result to flush the detokenizer, so trust its count.
+                stats.tokens = getattr(chunk, "generation_tokens", None) or stats.tokens
+                stats.prompt_tokens = (
+                    getattr(chunk, "prompt_tokens", 0) or stats.prompt_tokens
+                )
+                stats.finish_reason = (
+                    getattr(chunk, "finish_reason", None) or stats.finish_reason
+                )
+                if chunk.text:
+                    for delta in (
+                        splitter.feed(chunk.text) if splitter else [Delta(chunk.text)]
+                    ):
+                        yield delta
+        finally:
+            with CancelScope(shield=True):
+                await active_model.run(chunks.close)
 
         for delta in splitter.close() if splitter else []:
             yield delta

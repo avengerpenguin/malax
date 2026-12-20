@@ -159,10 +159,13 @@ def api(request, client):
     params=[
         # Thinking switched off in template, </think> in prompt
         "mlx-community/Qwen3.5-0.8B-MLX-4bit",
+        "unsloth/Qwen3-0.6B-GGUF:Q4_K_M",
         # Writes <think> tag itself
         "mlx-community/DeepSeek-R1-Distill-Qwen-1.5B-4bit",
+        "unsloth/DeepSeek-R1-Distill-Qwen-1.5B-GGUF:Q4_K_M",
         # Doesn't think
         "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+        "bartowski/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M",
     ]
 )
 def model(request):

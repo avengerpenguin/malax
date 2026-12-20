@@ -1,4 +1,4 @@
-"""The single MLX thread and the one model it holds; shared by the MLX runners."""
+"""The single model worker shared by the MLX and GGUF runners."""
 
 import asyncio
 import gc
@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import mlx.core as mx
+from anyio import CancelScope
 
 
 def clear_mlx_cache_sync():
@@ -46,6 +47,7 @@ class ActiveModel:
         self.name: str | None = None
         self.backend: str | None = None
         self.model: Any | None = None
+        self.cleanup: Callable[[Any], None] | None = None
         self.lock = asyncio.Lock()
         self.waiting_requests: int = 0
 
@@ -55,15 +57,18 @@ class ActiveModel:
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
-            # The MLX thread can't be interrupted. Don't let the caller release the lock
+            # The worker can't be interrupted. Don't let the caller release the lock
             # (and let another model load) until this job has really finished.
-            while not future.done():
-                try:
-                    await asyncio.shield(future)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:  # noqa: BLE001 - preserve cancellation while draining MLX work.
-                    break
+            with CancelScope(shield=True):
+                while not future.done():
+                    try:
+                        await asyncio.shield(future)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:  # noqa: BLE001 - preserve cancellation while draining work.
+                        break
+                if not future.cancelled():
+                    future.exception()
             raise
 
     @asynccontextmanager
@@ -80,7 +85,12 @@ class ActiveModel:
             self.lock.release()
 
     async def load(
-        self, name: str, loader: Callable[[], Any], *, backend: str = "default"
+        self,
+        name: str,
+        loader: Callable[[], Any],
+        *,
+        backend: str = "default",
+        cleanup: Callable[[Any], None] | None = None,
     ) -> Any:
         if self.name == name and self.backend == backend:
             return self.model
@@ -89,12 +99,11 @@ class ActiveModel:
 
         print(f"Loading model: {name} ({backend})")
 
-        def load_and_store() -> Any:
-            # Store on the MLX thread so a cancelled caller can't drop the result,
+        def load_and_store():
+            # Store on the worker so a cancelled caller can't drop the result,
             # leaving the model in memory with nothing pointing to it to unload.
-            model = load_sync(loader)
-            self.model, self.name, self.backend = model, name, backend
-            return model
+            self.model = load_sync(loader)
+            self.name, self.backend, self.cleanup = name, backend, cleanup
 
         await self.run(load_and_store)
         print(f"Loaded model: {name} ({memory_stats()})")
@@ -106,6 +115,16 @@ class ActiveModel:
             return
 
         print(f"Unloading model: {self.name} ({memory_stats()})")
+
+        if (cleanup := self.cleanup) is not None:
+
+            def close_and_clear():
+                cleanup(self.model)
+                self.model = self.name = self.backend = self.cleanup = None
+
+            await self.run(close_and_clear)
+            print(f"Unloaded ({memory_stats()})")
+            return
 
         # Chat models are a (model, processor, config) tuple; track the model itself.
         target = self.model[0] if isinstance(self.model, tuple) else self.model
