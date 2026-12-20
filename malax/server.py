@@ -8,7 +8,7 @@ import os
 import time
 import urllib.parse
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal
 
 import mlx.core as mx
 import requests
+from anyio import CancelScope
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from huggingface_hub import scan_cache_dir
@@ -24,7 +25,9 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
+from starlette.types import Send
 
+from malax.gguf_runner import parse_gguf_model_id, stream_gguf_generate
 from malax.lm_runner import stream_lm_generate
 from malax.mflux_runner import (
     ImageEditRequest,
@@ -36,7 +39,7 @@ from malax.mflux_runner import (
 from malax.mlx_runtime import ActiveModel
 from malax.tool_calls import ParsedToolCall, ToolCallSplitter, split_tool_calls
 from malax.tts_runner import SpeechRequest, check_format, run_speech
-from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
+from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate, uses_tools
 
 USER_AGENT = os.getenv("HTTP_USER_AGENT", "malax/0.1 (local ML gateway)")
 # MLX keeps freed buffers for reuse; uncapped, that cache can be as big as the model itself.
@@ -45,12 +48,6 @@ MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "50")) * 1024**2)
 # Starlette spools uploads over 1MB to a temp file. Images must never touch the disk, so raise the
 # threshold to the request cap; images_edits rejects anything bigger before parsing the form.
 MultiPartParser.spool_max_size = MAX_UPLOAD_BYTES
-
-
-def generation_runner(
-    images: list[Image.Image],
-) -> Callable[..., AsyncIterator[Delta]]:
-    return stream_mlx_generate if images else stream_lm_generate
 
 
 class InputContent(BaseModel):
@@ -455,12 +452,69 @@ async def fetch_images(urls: list[str]) -> list[Image.Image]:
     )
 
 
-async def collect(chunks: AsyncIterator[Delta]) -> tuple[str, str]:
+def generation_runner(
+    model: str,
+    image_urls: list[str],
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> Callable[..., AsyncGenerator[Delta, None]]:
+    if parse_gguf_model_id(model) is None:
+        return stream_mlx_generate if image_urls else stream_lm_generate
+    if image_urls:
+        raise HTTPException(400, "GGUF image inputs are not supported yet")
+    if uses_tools(messages, tools):
+        raise HTTPException(501, "GGUF tools are not supported yet")
+    return stream_gguf_generate
+
+
+@asynccontextmanager
+async def closing_stream(chunks: AsyncGenerator):
+    try:
+        yield chunks
+    finally:
+        # Starlette can cancel the entire scope when the connection closes.
+        with CancelScope(shield=True):
+            await chunks.aclose()
+
+
+class GenerationResponse(StreamingResponse):
+    def __init__(
+        self,
+        chunks: AsyncGenerator[Delta, None],
+        events: Callable[[AsyncGenerator[Delta, None]], AsyncGenerator[str, None]],
+        *,
+        preflight: bool,
+    ):
+        self.chunks = chunks
+        self.events = events
+        self.preflight = preflight
+        super().__init__((), media_type="text/event-stream")
+
+    async def stream_response(self, send: Send) -> None:
+        async with closing_stream(self.chunks):
+            # GGUF loading, template rendering and grammar setup are lazy. Surface any
+            # startup error before Starlette sends the HTTP status and SSE headers.
+            first = await anext(self.chunks, None) if self.preflight else None
+
+            async def replay():
+                if first is not None:
+                    yield first
+                async for delta in self.chunks:
+                    yield delta
+
+            async with closing_stream(replay()) as replayed:
+                async with closing_stream(self.events(replayed)) as events:
+                    self.body_iterator = events
+                    await super().stream_response(send)
+
+
+async def collect(chunks: AsyncGenerator[Delta, None]) -> tuple[str, str]:
     """Drain a stream into (answer, reasoning)."""
     text: list[str] = []
     reasoning: list[str] = []
-    async for delta in chunks:
-        (reasoning if delta.reasoning else text).append(delta.text)
+    async with closing_stream(chunks):
+        async for delta in chunks:
+            (reasoning if delta.reasoning else text).append(delta.text)
     return "".join(text), "".join(reasoning)
 
 
@@ -519,13 +573,13 @@ def response_object(
 
 async def stream_response_events(
     *,
-    chunks: AsyncIterator[Delta],
+    chunks: AsyncGenerator[Delta, None],
     stats: GenerationStats,
     request: ResponsesRequest,
     response_id: str,
     message_id: str,
     reasoning_id: str,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     sequence = itertools.count()
 
     def event(type_: str, **fields: Any) -> str:
@@ -627,12 +681,12 @@ def chat_completion_object(
 
 async def stream_chat_chunks(
     *,
-    chunks: AsyncIterator[Delta],
+    chunks: AsyncGenerator[Delta, None],
     stats: GenerationStats,
     request: ChatCompletionsRequest,
     completion_id: str,
     tools: list[dict[str, Any]] | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     created = int(time.time())
 
     def chunk(
@@ -735,10 +789,11 @@ async def retrieve_model(model: str, active_model: ActiveModelDep):
 @app.post("/v1/responses")
 async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
     messages, image_urls = to_chat_messages(request)
+    runner = generation_runner(request.model, image_urls, messages)
     images = await fetch_images(image_urls)
 
     stats = GenerationStats()
-    chunks = generation_runner(images)(
+    chunks = runner(
         active_model=active_model,
         model_name=request.model,
         max_tokens=request.max_output_tokens,
@@ -756,9 +811,10 @@ async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
     }
 
     if request.stream:
-        return StreamingResponse(
-            stream_response_events(chunks=chunks, stats=stats, **ids),
-            media_type="text/event-stream",
+        return GenerationResponse(
+            chunks,
+            lambda deltas: stream_response_events(chunks=deltas, stats=stats, **ids),
+            preflight=runner is stream_gguf_generate,
         )
 
     text, reasoning = await collect(chunks)
@@ -778,12 +834,13 @@ async def chat_completions(
         schema = None
 
     messages, image_urls = chat_to_messages(request)
+    runner = generation_runner(request.model, image_urls, messages, tools)
     if schema is not None:
         messages = with_format_instruction(messages, schema)
     images = await fetch_images(image_urls)
 
     stats = GenerationStats()
-    chunks = generation_runner(images)(
+    chunks = runner(
         active_model=active_model,
         model_name=request.model,
         max_tokens=request.token_limit(),
@@ -798,15 +855,16 @@ async def chat_completions(
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
 
     if request.stream:
-        return StreamingResponse(
-            stream_chat_chunks(
-                chunks=chunks,
+        return GenerationResponse(
+            chunks,
+            lambda deltas: stream_chat_chunks(
+                chunks=deltas,
                 stats=stats,
                 request=request,
                 completion_id=completion_id,
                 tools=tools,
             ),
-            media_type="text/event-stream",
+            preflight=runner is stream_gguf_generate,
         )
 
     text, reasoning = await collect(chunks)

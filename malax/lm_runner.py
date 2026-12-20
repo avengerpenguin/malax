@@ -1,8 +1,9 @@
 """Text-only generation via mlx-lm."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import HTTPException
 from huggingface_hub.errors import RepositoryNotFoundError
 from mlx_lm import load
@@ -46,7 +47,7 @@ async def stream_lm_generate(
     stats: GenerationStats,
     tools: list[dict[str, Any]] | None = None,
     schema: dict[str, Any] | None = None,
-) -> AsyncIterator[Delta]:
+) -> AsyncGenerator[Delta, None]:
     """Stream text-only MLX-LM deltas and fill in generation statistics."""
     if images:
         raise ValueError("mlx-lm generation does not support image inputs")
@@ -118,19 +119,23 @@ async def stream_lm_generate(
             del model
 
         # Keep MLX work on the single worker and hold the lock until decoding ends.
-        while (chunk := await active_model.run(next, chunks, None)) is not None:
-            stats.tokens = getattr(chunk, "generation_tokens", None) or stats.tokens
-            stats.prompt_tokens = (
-                getattr(chunk, "prompt_tokens", 0) or stats.prompt_tokens
-            )
-            stats.finish_reason = (
-                getattr(chunk, "finish_reason", None) or stats.finish_reason
-            )
-            if chunk.text:
-                for delta in (
-                    splitter.feed(chunk.text) if splitter else [Delta(chunk.text)]
-                ):
-                    yield delta
+        try:
+            while (chunk := await active_model.run(next, chunks, None)) is not None:
+                stats.tokens = getattr(chunk, "generation_tokens", None) or stats.tokens
+                stats.prompt_tokens = (
+                    getattr(chunk, "prompt_tokens", 0) or stats.prompt_tokens
+                )
+                stats.finish_reason = (
+                    getattr(chunk, "finish_reason", None) or stats.finish_reason
+                )
+                if chunk.text:
+                    for delta in (
+                        splitter.feed(chunk.text) if splitter else [Delta(chunk.text)]
+                    ):
+                        yield delta
+        finally:
+            with CancelScope(shield=True):
+                await active_model.run(chunks.close)
 
         for delta in splitter.close() if splitter else []:
             yield delta
