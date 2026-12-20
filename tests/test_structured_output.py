@@ -1,8 +1,12 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from pydantic import BaseModel
 
+from malax import lm_runner
+from malax.mlx_runtime import ActiveModel
+from malax.vlm_runner import GenerationStats
 from conftest import MODEL
 
 pytestmark = pytest.mark.slow
@@ -37,6 +41,40 @@ def test_json_object(client):
         response_format={"type": "json_object"},
     )
     assert isinstance(json.loads(text), dict)
+
+
+@pytest.mark.asyncio
+async def test_failed_json_setup_does_not_prevent_unload(monkeypatch):
+    class Model:
+        pass
+
+    def fail_setup(tokenizer, schema):
+        raise ValueError("Cannot build JSON logits processor")
+
+    monkeypatch.setattr(lm_runner, "load", lambda *args, **kwargs: (Model(), object()))
+    monkeypatch.setattr(lm_runner, "render_prompt", lambda *args: "prompt")
+    monkeypatch.setattr(lm_runner, "json_logits_processors", fail_setup)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        active_model = ActiveModel(executor)
+        chunks = lm_runner.stream_lm_generate(
+            active_model=active_model,
+            model_name=MODEL,
+            max_tokens=8,
+            temperature=0,
+            top_p=None,
+            messages=EXTRACT,
+            images=[],
+            stats=GenerationStats(),
+            schema={"type": "object"},
+        )
+        with pytest.raises(
+            ValueError, match="Cannot build JSON logits processor"
+        ) as error:
+            await anext(chunks)
+
+        await active_model.unload()
+        assert error.value.__traceback__ is not None
 
 
 def test_json_schema(client):

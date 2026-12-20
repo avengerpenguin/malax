@@ -1,4 +1,10 @@
+import asyncio
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
 from conftest import data_uri
+from malax.lm_runner import stream_lm_generate
+from malax.vlm_runner import GenerationStats
 
 OTTER = (
     "https://upload.wikimedia.org/wikipedia/commons/d/d3/Fischotter%2C_Lutra_Lutra.JPG"
@@ -12,6 +18,59 @@ def test_answers_question(api):
         user="How do I check if a Python object is an instance of a class?",
     )
     assert "isinstance" in r.text
+
+
+def test_text_runner_reports_prefill_progress_without_leaking_into_output(
+    monkeypatch, capsys
+):
+    class FakeActiveModel:
+        @asynccontextmanager
+        async def session(self):
+            yield
+
+        async def load(self, *_args, **_kwargs):
+            tokenizer = SimpleNamespace(
+                apply_chat_template=lambda *_args, **_kwargs: "prompt"
+            )
+            return object(), tokenizer
+
+        async def run(self, function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+    def fake_stream_generate(*_args, prompt_progress_callback, **_kwargs):
+        prompt_progress_callback(0, 10)
+        prompt_progress_callback(4, 10)
+        prompt_progress_callback(10, 10)
+        yield SimpleNamespace(
+            text="answer",
+            generation_tokens=1,
+            prompt_tokens=10,
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr("malax.lm_runner.stream_generate", fake_stream_generate)
+
+    async def generate():
+        chunks = stream_lm_generate(
+            active_model=FakeActiveModel(),
+            model_name="test/model",
+            max_tokens=10,
+            temperature=None,
+            top_p=None,
+            messages=[{"role": "user", "content": "hello"}],
+            images=[],
+            stats=GenerationStats(),
+        )
+        return "".join([delta.text async for delta in chunks])
+
+    response_text = asyncio.run(generate())
+    output = capsys.readouterr().out
+
+    assert response_text == "answer"
+    assert "prompt prefill: 0/10 tokens" in output
+    assert "prompt prefill: 4/10 tokens" in output
+    assert "prompt prefill: 10/10 tokens" in output
+    assert "prompt prefill" not in response_text
 
 
 def test_basic_question(api, model):

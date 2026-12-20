@@ -8,7 +8,7 @@ import os
 import time
 import urllib.parse
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 
+from malax.lm_runner import stream_lm_generate
 from malax.mflux_runner import (
     ImageEditRequest,
     ImageGenerationRequest,
@@ -44,6 +45,12 @@ MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "50")) * 1024**2)
 # Starlette spools uploads over 1MB to a temp file. Images must never touch the disk, so raise the
 # threshold to the request cap; images_edits rejects anything bigger before parsing the form.
 MultiPartParser.spool_max_size = MAX_UPLOAD_BYTES
+
+
+def generation_runner(
+    images: list[Image.Image],
+) -> Callable[..., AsyncIterator[Delta]]:
+    return stream_mlx_generate if images else stream_lm_generate
 
 
 class InputContent(BaseModel):
@@ -731,7 +738,7 @@ async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
     images = await fetch_images(image_urls)
 
     stats = GenerationStats()
-    chunks = stream_mlx_generate(
+    chunks = generation_runner(images)(
         active_model=active_model,
         model_name=request.model,
         max_tokens=request.max_output_tokens,
@@ -776,7 +783,7 @@ async def chat_completions(
     images = await fetch_images(image_urls)
 
     stats = GenerationStats()
-    chunks = stream_mlx_generate(
+    chunks = generation_runner(images)(
         active_model=active_model,
         model_name=request.model,
         max_tokens=request.token_limit(),

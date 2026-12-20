@@ -420,7 +420,9 @@ async def run_mflux(
 
     try:
         async with active_model.session():
-            model = await active_model.load(request.model_key(), loader)
+            model = await active_model.load(
+                request.model_key(), loader, backend="mflux"
+            )
             images_b64 = await active_model.run(
                 generate_images_sync, model, request, size, **inputs
             )

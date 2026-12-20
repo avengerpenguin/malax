@@ -1,4 +1,4 @@
-"""The single MLX thread and the one model it holds; shared by the mflux and mlx-vlm runners."""
+"""The single MLX thread and the one model it holds; shared by the MLX runners."""
 
 import asyncio
 import gc
@@ -38,12 +38,13 @@ def memory_stats() -> str:
 
 
 class ActiveModel:
-    """Holds at most one model (chat or image) in memory at a time."""
+    """Holds at most one model in memory at a time."""
 
     def __init__(self, executor: ThreadPoolExecutor):
         # MLX work must stay on this one thread; the lock below serialises use of it.
         self.executor = executor
         self.name: str | None = None
+        self.backend: str | None = None
         self.model: Any | None = None
         self.lock = asyncio.Lock()
         self.waiting_requests: int = 0
@@ -78,19 +79,21 @@ class ActiveModel:
         finally:
             self.lock.release()
 
-    async def load(self, name: str, loader: Callable[[], Any]) -> Any:
-        if self.name == name:
+    async def load(
+        self, name: str, loader: Callable[[], Any], *, backend: str = "default"
+    ) -> Any:
+        if self.name == name and self.backend == backend:
             return self.model
 
         await self.unload()
 
-        print(f"Loading model: {name}")
+        print(f"Loading model: {name} ({backend})")
 
         def load_and_store() -> Any:
             # Store on the MLX thread so a cancelled caller can't drop the result,
             # leaving the model in memory with nothing pointing to it to unload.
             model = load_sync(loader)
-            self.model, self.name = model, name
+            self.model, self.name, self.backend = model, name, backend
             return model
 
         await self.run(load_and_store)
@@ -114,6 +117,7 @@ class ActiveModel:
 
         self.model = None
         self.name = None
+        self.backend = None
 
         await self.run(clear_mlx_cache_sync)
 

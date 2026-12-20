@@ -193,7 +193,9 @@ async def stream_mlx_generate(
     async with active_model.session():
         try:
             model, processor, config = await active_model.load(
-                model_name, lambda: (*load(model_name), load_config(model_name))
+                model_name,
+                lambda: (*load(model_name), load_config(model_name)),
+                backend="vlm",
             )
         except RepositoryNotFoundError:
             # Hugging Face also reports gated or private repos this way (it answers 401 for missing repos too).
