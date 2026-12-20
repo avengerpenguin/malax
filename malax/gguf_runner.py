@@ -5,6 +5,7 @@ import re
 from codecs import getincrementaldecoder
 from collections.abc import AsyncGenerator, Generator
 from contextlib import closing
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
     from llama_cpp import Llama
 
 _QUANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]*")
+_SHARD = re.compile(r"-[0-9]+-of-[0-9]+$")
+_PROJECTOR = re.compile(r"(?:^|[-_.])mmproj(?:[-_.]|$)", re.IGNORECASE)
 
 
 def parse_gguf_model_id(model_name: str) -> tuple[str, str] | None:
@@ -45,6 +48,18 @@ def parse_gguf_model_id(model_name: str) -> tuple[str, str] | None:
     return repo, quant
 
 
+def gguf_file_quant(filename: str) -> str | None:
+    """Extract the selector suffix of a standalone GGUF weight file."""
+    path = PurePosixPath(filename)
+    stem = path.stem
+    if path.suffix != ".gguf" or _SHARD.search(stem) or _PROJECTOR.search(stem):
+        return None
+    prefix, _, quant = stem.rpartition("-")
+    if prefix and _QUANT.fullmatch(quant):
+        return quant
+    return None
+
+
 def load_gguf(repo: str, quant: str) -> "Llama":
     try:
         from llama_cpp import Llama
@@ -55,7 +70,9 @@ def load_gguf(repo: str, quant: str) -> "Llama":
 
     suffix = f"-{quant}.gguf"
     try:
-        matches = sorted(f for f in list_repo_files(repo) if f.endswith(suffix))
+        matches = sorted(
+            f for f in list_repo_files(repo) if gguf_file_quant(f) == quant
+        )
         if not matches:
             raise HTTPException(404, f"No GGUF file ending in '{suffix}' in '{repo}'")
         if len(matches) != 1:

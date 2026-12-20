@@ -8,6 +8,7 @@ import os
 import time
 import urllib.parse
 import uuid
+from collections import Counter
 from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -27,7 +28,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 from starlette.types import Send
 
-from malax.gguf_runner import parse_gguf_model_id, stream_gguf_generate
+from malax.gguf_runner import gguf_file_quant, parse_gguf_model_id, stream_gguf_generate
 from malax.lm_runner import stream_lm_generate
 from malax.mflux_runner import (
     ImageEditRequest,
@@ -244,8 +245,30 @@ def list_cached_models_sync(active_name: str | None) -> list[dict[str, Any]]:
         image_models = models_for_repo(repo.repo_id)
 
         if not image_models:
-            entries.append(
-                {"id": repo.repo_id, **common, "active": active == repo.repo_id}
+            # The same repo-relative path can appear in several cached revisions.
+            files = {
+                file.file_path.relative_to(revision.snapshot_path)
+                for revision in repo.revisions
+                for file in revision.files
+            }
+            suffixes = {file.suffix.lower() for file in files}
+            model_ids = []
+            if ".gguf" not in suffixes or ".safetensors" in suffixes:
+                model_ids.append(repo.repo_id)
+            if ".gguf" in suffixes and "/" in repo.repo_id:
+                quants = Counter(
+                    quant
+                    for file in files
+                    if (quant := gguf_file_quant(file.as_posix())) is not None
+                )
+                model_ids.extend(
+                    f"{repo.repo_id}:{quant}"
+                    for quant in sorted(quants)
+                    if quants[quant] == 1
+                )
+            entries.extend(
+                {"id": model_id, **common, "active": active == model_id}
+                for model_id in model_ids
             )
             continue
 

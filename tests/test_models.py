@@ -5,17 +5,38 @@ from conftest import MODEL
 
 ZIMAGE_REPO = "filipstrand/Z-Image-Turbo-mflux-4bit"
 ZIMAGE = f"z_image.ZImage/{ZIMAGE_REPO}"
+GGUF_REPO = "unsloth/Qwen3-0.6B-GGUF"
+MIXED_REPO = "owner/mixed"
+SPLIT_REPO = "owner/split-only"
 
 
 @pytest.fixture
 def model_cache(tmp_path, monkeypatch):
     from malax import server
 
-    for repo_id in (MODEL, ZIMAGE_REPO):
+    def cache_files(repo_id, *files, revision="0" * 40):
         repo = tmp_path / f"models--{repo_id.replace('/', '--')}"
-        snapshot = repo / "snapshots" / ("0" * 40)
-        snapshot.mkdir(parents=True)
-        (snapshot / "config.json").write_text("{}")
+        snapshot = repo / "snapshots" / revision
+        for filename in files:
+            path = snapshot / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    for repo_id in (MODEL, ZIMAGE_REPO):
+        cache_files(repo_id, "config.json")
+    cache_files(
+        GGUF_REPO,
+        "config.json",
+        "Qwen3-0.6B-Q4_K_M.gguf",
+        "weights/Qwen3-0.6B-Q8_0.gguf",
+        "Qwen3-0.6B-Q5_K_M.gguf",
+        "weights/Qwen3-0.6B-Q5_K_M.gguf",
+        "mmproj-Q4_K_M.gguf",
+        "mmproj-F16.gguf",
+    )
+    cache_files(GGUF_REPO, "Qwen3-0.6B-Q4_K_M.gguf", revision="1" * 40)
+    cache_files(MIXED_REPO, "model-Q4_K_M.gguf", "model.safetensors")
+    cache_files(SPLIT_REPO, "model-Q4_K_M-00001-of-00002.gguf")
 
     scan_cache_dir = server.scan_cache_dir
     monkeypatch.setattr(server, "scan_cache_dir", lambda: scan_cache_dir(tmp_path))
@@ -26,6 +47,31 @@ def test_list_models(client, model_cache):
     model_names = [model.id for model in models.data]
     assert MODEL in model_names
     assert ZIMAGE in model_names
+
+
+def test_gguf_models_include_quant_suffix(client, model_cache):
+    models = client.models.list()
+    assert [model.id for model in models.data if model.repo_id == GGUF_REPO] == [
+        f"{GGUF_REPO}:Q4_K_M",
+        f"{GGUF_REPO}:Q8_0",
+    ]
+    assert [model.id for model in models.data if model.repo_id == MIXED_REPO] == [
+        MIXED_REPO,
+        f"{MIXED_REPO}:Q4_K_M",
+    ]
+    assert not any(model.repo_id == SPLIT_REPO for model in models.data)
+
+
+def test_retrieve_active_gguf_quant(http_client, model_cache, server, monkeypatch):
+    active_id = f"{GGUF_REPO}:Q4_K_M"
+    monkeypatch.setattr(server.state.active_model, "name", active_id)
+
+    response = http_client.get(f"/v1/models/{active_id}")
+    assert response.status_code == 200
+    assert response.json()["id"] == active_id
+    assert response.json()["active"] is True
+    assert not http_client.get(f"/v1/models/{GGUF_REPO}:Q8_0").json()["active"]
+    assert http_client.get(f"/v1/models/{GGUF_REPO}").status_code == 404
 
 
 def test_image_models_advertise_their_endpoint(client, model_cache):
