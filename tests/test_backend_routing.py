@@ -21,12 +21,12 @@ from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
     ],
 )
 def test_generation_runner_selects_backend(model, image_urls, expected):
-    assert generation_runner(model, image_urls, []) is expected
+    assert generation_runner(model, image_urls) is expected
 
 
 def test_generation_runner_rejects_gguf_image_inputs():
     with pytest.raises(HTTPException, match="GGUF image inputs"):
-        generation_runner("owner/model:Q4_K_M", ["https://example.org/image.jpg"], [])
+        generation_runner("owner/model:Q4_K_M", ["https://example.org/image.jpg"])
 
 
 @pytest.mark.parametrize(
@@ -34,7 +34,15 @@ def test_generation_runner_rejects_gguf_image_inputs():
     [
         ("responses", {"input": "hello"}),
         ("chat/completions", {"messages": [{"role": "user", "content": "hello"}]}),
+        (
+            "chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            },
+        ),
     ],
+    ids=["responses", "chat", "chat-with-tools"],
 )
 def test_gguf_stream_reports_load_error_before_sse(
     http_client, monkeypatch, path, inputs
@@ -48,6 +56,59 @@ def test_gguf_stream_reports_load_error_before_sse(
     )
     assert response.status_code == 404
     assert response.json() == {"detail": "Missing owner/model:Q4_K_M"}
+
+
+@pytest.mark.parametrize("offer_tools", [True, False], ids=["tools", "history-only"])
+def test_gguf_render_prompt_includes_tool_context(offer_tools):
+    class GGUFModel:
+        metadata = {
+            "tokenizer.chat_template": (
+                "{% for tool in tools or [] %}{{ tool.function.description }}\n{% endfor %}"
+                "{% for message in messages %}"
+                "{% for call in message.tool_calls or [] %}"
+                "{{ call.function.name }}: {{ call.function.arguments.city }}\n"
+                "{% endfor %}"
+                "{% if message.role == 'tool' %}"
+                "{{ message.tool_call_id }}: {{ message.content }}\n"
+                "{% endif %}{% endfor %}"
+            )
+        }
+
+        def token_bos(self):
+            return -1
+
+        def token_eos(self):
+            return -1
+
+        def tokenize(self, prompt, **kwargs):
+            return list(prompt)
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 31°C"},
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "get_weather", "description": "Weather"},
+        }
+    ]
+
+    prompt, _ = gguf_runner.render_prompt(
+        GGUFModel(), messages, tools=tools if offer_tools else None
+    )
+
+    assert prompt.splitlines() == [
+        *(["Weather"] if offer_tools else []),
+        "get_weather: Paris",
+        "call_1: Sunny, 31°C",
+    ]
 
 
 @pytest.mark.asyncio

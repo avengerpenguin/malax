@@ -21,7 +21,6 @@ from malax.vlm_runner import (
     ThinkSplitter,
     bound_integers,
     starts_in_reasoning,
-    uses_tools,
 )
 
 if TYPE_CHECKING:
@@ -92,7 +91,9 @@ def load_gguf(repo: str, quant: str) -> "Llama":
 
 
 def render_prompt(
-    model: "Llama", messages: list[dict[str, Any]]
+    model: "Llama",
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
 ) -> tuple[str, list[int]]:
     from jinja2 import TemplateError
     from transformers.utils.chat_template_utils import render_jinja_template
@@ -115,6 +116,7 @@ def render_prompt(
         (prompt,), _ = render_jinja_template(
             conversations=[messages],
             chat_template=template,
+            tools=tools,
             add_generation_prompt=True,
             bos_token=bos,
             eos_token=special_token(model.token_eos()),
@@ -135,6 +137,7 @@ def generate_gguf(
     model: "Llama",
     *,
     messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
     max_tokens: int,
     temperature: float | None,
     top_p: float | None,
@@ -143,7 +146,7 @@ def generate_gguf(
 ) -> Generator[Delta, None, None]:
     from llama_cpp import LlamaGrammar, llama_vocab_is_eog
 
-    prompt, tokens = render_prompt(model, messages)
+    prompt, tokens = render_prompt(model, messages, tools)
     stats.prompt_tokens = len(tokens)
     remaining = model.n_ctx() - stats.prompt_tokens
     if remaining <= 0:
@@ -217,8 +220,6 @@ async def stream_gguf_generate(
         raise HTTPException(400, "GGUF requires a quant in owner/repo:quant")
     if images:
         raise HTTPException(400, "GGUF image inputs are not supported yet")
-    if uses_tools(messages, tools):
-        raise HTTPException(501, "GGUF tools are not supported yet")
     if max_tokens <= 0:
         raise HTTPException(400, "GGUF max tokens must be positive")
 
@@ -233,6 +234,7 @@ async def stream_gguf_generate(
         chunks = generate_gguf(
             model,
             messages=messages,
+            tools=tools,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,

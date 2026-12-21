@@ -40,7 +40,7 @@ from malax.mflux_runner import (
 from malax.mlx_runtime import ActiveModel
 from malax.tool_calls import ParsedToolCall, ToolCallSplitter, split_tool_calls
 from malax.tts_runner import SpeechRequest, check_format, run_speech
-from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate, uses_tools
+from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
 
 USER_AGENT = os.getenv("HTTP_USER_AGENT", "malax/0.1 (local ML gateway)")
 # MLX keeps freed buffers for reuse; uncapped, that cache can be as big as the model itself.
@@ -478,15 +478,11 @@ async def fetch_images(urls: list[str]) -> list[Image.Image]:
 def generation_runner(
     model: str,
     image_urls: list[str],
-    messages: list[dict[str, Any]],
-    tools: list[dict[str, Any]] | None = None,
 ) -> Callable[..., AsyncGenerator[Delta, None]]:
     if parse_gguf_model_id(model) is None:
         return stream_mlx_generate if image_urls else stream_lm_generate
     if image_urls:
         raise HTTPException(400, "GGUF image inputs are not supported yet")
-    if uses_tools(messages, tools):
-        raise HTTPException(501, "GGUF tools are not supported yet")
     return stream_gguf_generate
 
 
@@ -812,7 +808,7 @@ async def retrieve_model(model: str, active_model: ActiveModelDep):
 @app.post("/v1/responses")
 async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
     messages, image_urls = to_chat_messages(request)
-    runner = generation_runner(request.model, image_urls, messages)
+    runner = generation_runner(request.model, image_urls)
     images = await fetch_images(image_urls)
 
     stats = GenerationStats()
@@ -857,7 +853,7 @@ async def chat_completions(
         schema = None
 
     messages, image_urls = chat_to_messages(request)
-    runner = generation_runner(request.model, image_urls, messages, tools)
+    runner = generation_runner(request.model, image_urls)
     if schema is not None:
         messages = with_format_instruction(messages, schema)
     images = await fetch_images(image_urls)
