@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Any
 from anyio import CancelScope
 from fastapi import HTTPException
 from huggingface_hub import hf_hub_download, list_repo_files
-from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
+from huggingface_hub.errors import (
+    GatedRepoError,
+    HfHubHTTPError,
+    RepositoryNotFoundError,
+)
 from huggingface_hub.utils import HFValidationError, validate_repo_id
 
 from malax.mlx_runtime import ActiveModel
@@ -70,7 +74,10 @@ def load_gguf(repo: str, quant: str) -> "Llama":
     suffix = f"-{quant}.gguf"
     try:
         matches = sorted(
-            f for f in list_repo_files(repo) if gguf_file_quant(f) == quant
+            f
+            for f in list_repo_files(repo)
+            if (file_quant := gguf_file_quant(f)) is not None
+            and file_quant.casefold() == quant.casefold()
         )
         if not matches:
             raise HTTPException(404, f"No GGUF file ending in '{suffix}' in '{repo}'")
@@ -79,6 +86,11 @@ def load_gguf(repo: str, quant: str) -> "Llama":
                 400, f"Multiple GGUF files ending in '{suffix}' in '{repo}'"
             )
         path = hf_hub_download(repo_id=repo, filename=matches[0])
+    except GatedRepoError as exc:
+        raise HTTPException(
+            403,
+            f"Access to gated GGUF repository '{repo}' is restricted; accept its license and authenticate with Hugging Face",
+        ) from exc
     except RepositoryNotFoundError as exc:
         raise HTTPException(404, f"GGUF repository '{repo}' not found") from exc
     except (HfHubHTTPError, OSError, RuntimeError) as exc:
@@ -103,6 +115,11 @@ def render_prompt(
     )
     if not template:
         raise HTTPException(400, "GGUF model has no embedded chat template")
+
+    architecture = str(model.metadata.get("general.architecture", "")).lower()
+    if architecture == "gemma3" or "<start_of_turn>" in template:
+        messages = _gemma_messages(messages, tools)
+        tools = None
 
     def special_token(token: int) -> str:
         return (
@@ -131,6 +148,66 @@ def render_prompt(
         special=True,
     )
     return prompt, tokens
+
+
+def _gemma_messages(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+) -> list[dict[str, str]]:
+    tool_prompt = ""
+    if tools:
+        descriptions = []
+        for tool in tools:
+            function = tool["function"]
+            descriptions.append(
+                f"- {function['name']}: {function.get('description', '')}\n"
+                f"  Parameters: {json.dumps(function.get('parameters', {}))}"
+            )
+        tool_prompt = (
+            "You may call one of these tools when needed:\n"
+            + "\n".join(descriptions)
+            + '\nIf a tool is needed, respond only with <tool_call>{"name":"TOOL_NAME",'
+            '"arguments":{...}}</tool_call>. Use the exact tool name and provide '
+            "arguments matching its parameter schema. Do not include any other text "
+            "in a tool call. If no tool is needed, answer normally.\n\n"
+        )
+
+    converted: list[dict[str, str]] = []
+    system_content = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content") or ""
+        if role == "system":
+            system_content.append(str(content))
+        elif role == "assistant":
+            content = str(content)
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                content += (
+                    f'<tool_call>{{"name":{json.dumps(function["name"])},'
+                    f'"arguments":{json.dumps(function.get("arguments", {}))}}}</tool_call>'
+                )
+            converted.append({"role": "assistant", "content": content})
+        elif role == "tool":
+            converted.append(
+                {
+                    "role": "user",
+                    "content": f"Tool result for {message.get('tool_call_id', '')}: {content}",
+                }
+            )
+        else:
+            converted.append({"role": "user", "content": str(content)})
+
+    if system_content:
+        tool_prompt = "\n".join(system_content) + "\n\n" + tool_prompt
+    if tool_prompt:
+        first_user = next(
+            (message for message in converted if message["role"] == "user"), None
+        )
+        if first_user is None:
+            converted.insert(0, {"role": "user", "content": tool_prompt.rstrip()})
+        else:
+            first_user["content"] = tool_prompt + first_user["content"]
+    return converted
 
 
 def generate_gguf(

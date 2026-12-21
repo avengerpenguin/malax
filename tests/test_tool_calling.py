@@ -7,6 +7,7 @@ from conftest import MODEL
 pytestmark = pytest.mark.slow
 
 GGUF_MODEL = "unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
+GEMMA_MODEL = "unsloth/gemma-4-E2B-it-GGUF:Q4_0"
 WEATHER = {
     "type": "function",
     "function": {
@@ -22,7 +23,7 @@ WEATHER = {
 ASK_WEATHER = [{"role": "user", "content": "What's the weather in Paris right now?"}]
 
 
-@pytest.fixture(params=[MODEL, GGUF_MODEL], ids=["mlx", "gguf"])
+@pytest.fixture(params=[MODEL, GGUF_MODEL, GEMMA_MODEL], ids=["mlx", "gguf", "gemma"])
 def tool_model(request):
     return request.param
 
@@ -43,6 +44,7 @@ def assert_weather_call(name, arguments):
         "mlx-community/Qwen3.5-0.8B-MLX-4bit",
         GGUF_MODEL,
         "bartowski/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M",
+        GEMMA_MODEL,
     ],
 )
 def test_calls_tool(client, model):
