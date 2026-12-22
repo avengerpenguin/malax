@@ -6,6 +6,8 @@ from conftest import MODEL
 
 pytestmark = pytest.mark.slow
 
+GGUF_MODEL = "unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
+GEMMA_MODEL = "unsloth/gemma-4-E2B-it-GGUF:Q4_0"
 WEATHER = {
     "type": "function",
     "function": {
@@ -21,8 +23,13 @@ WEATHER = {
 ASK_WEATHER = [{"role": "user", "content": "What's the weather in Paris right now?"}]
 
 
-def create(client, **kwargs):
-    return client.chat.completions.create(model=MODEL, temperature=0, **kwargs)
+@pytest.fixture(params=[MODEL, GGUF_MODEL, GEMMA_MODEL], ids=["mlx", "gguf", "gemma"])
+def tool_model(request):
+    return request.param
+
+
+def create(client, model, **kwargs):
+    return client.chat.completions.create(model=model, temperature=0, **kwargs)
 
 
 def assert_weather_call(name, arguments):
@@ -30,24 +37,30 @@ def assert_weather_call(name, arguments):
     assert "paris" in json.loads(arguments)["city"].lower()
 
 
-def test_calls_tool(client):
-    choice = create(client, messages=ASK_WEATHER, tools=[WEATHER]).choices[0]
+@pytest.mark.parametrize(
+    "model",
+    [
+        MODEL,
+        "mlx-community/Qwen3.5-0.8B-MLX-4bit",
+        GGUF_MODEL,
+        "bartowski/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M",
+        GEMMA_MODEL,
+    ],
+)
+def test_calls_tool(client, model):
+    choice = create(client, model, messages=ASK_WEATHER, tools=[WEATHER]).choices[0]
 
     assert choice.finish_reason == "tool_calls"
     [call] = choice.message.tool_calls
     assert call.id and call.type == "function"
     assert_weather_call(call.function.name, call.function.arguments)
+    assert "tool_call" not in (choice.message.content or "")
 
 
-def test_tool_markup_does_not_leak_into_content(client):
-    # Whatever native syntax the model uses must be parsed out, not passed through as text.
-    message = create(client, messages=ASK_WEATHER, tools=[WEATHER]).choices[0].message
-    assert not message.content or "tool_call" not in message.content
-
-
-def test_answers_directly_when_no_tool_is_needed(client):
+def test_answers_directly_when_no_tool_is_needed(client, tool_model):
     choice = create(
         client,
+        tool_model,
         messages=[
             {"role": "user", "content": "What is 2 + 2? Reply with just the number."}
         ],
@@ -59,16 +72,16 @@ def test_answers_directly_when_no_tool_is_needed(client):
     assert "4" in choice.message.content
 
 
-def test_tool_choice_none_suppresses_calls(client):
+def test_tool_choice_none_suppresses_calls(client, tool_model):
     choice = create(
-        client, messages=ASK_WEATHER, tools=[WEATHER], tool_choice="none"
+        client, tool_model, messages=ASK_WEATHER, tools=[WEATHER], tool_choice="none"
     ).choices[0]
 
     assert choice.finish_reason == "stop"
     assert not choice.message.tool_calls
 
 
-def test_uses_tool_result(client):
+def test_uses_tool_result(client, tool_model):
     # History is spelled out, so this checks prompt rendering independently of call parsing.
     history = [
         *ASK_WEATHER,
@@ -88,18 +101,20 @@ def test_uses_tool_result(client):
         },
         {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 31°C"},
     ]
-    choice = create(client, messages=history, tools=[WEATHER]).choices[0]
+    choice = create(client, tool_model, messages=history, tools=[WEATHER]).choices[0]
 
     assert choice.finish_reason == "stop"
     assert "31" in choice.message.content
 
 
-def test_stream_tool_call(client):
+def test_stream_tool_call(client, tool_model):
     calls: dict[int, dict[str, str]] = {}
     content = ""
     finish_reasons = []
 
-    for chunk in create(client, messages=ASK_WEATHER, tools=[WEATHER], stream=True):
+    for chunk in create(
+        client, tool_model, messages=ASK_WEATHER, tools=[WEATHER], stream=True
+    ):
         if not chunk.choices:
             continue
         choice = chunk.choices[0]

@@ -1,4 +1,4 @@
-"""Tool calls in model output: `<tool_call>` blocks with a JSON (Hermes, Qwen2.5/3) or XML (Qwen3-Coder, Qwen3.5) body."""
+"""Tool calls in model output: JSON/XML blocks (Qwen, Hermes) and native Gemma 4 calls."""
 
 import json
 import re
@@ -9,11 +9,25 @@ from typing import Any
 
 TOOL_OPEN = "<tool_call>"
 TOOL_CLOSE = "</tool_call>"
+_TOOL_TAGS = {TOOL_OPEN: TOOL_CLOSE, "<|tool_call>": "<tool_call|>"}
+_TOOL_START = re.compile("|".join(re.escape(tag) for tag in _TOOL_TAGS))
 
 # A function block must be closed, so a call cut off by max_tokens is never mistaken for a complete one.
 _FUNCTION = re.compile(r"<function=([^>]+)>(.*?)</function>", re.DOTALL)
 _PARAMETER = re.compile(
     r"<parameter=([^>]+)>(.*?)(?:</parameter>|(?=<parameter=)|\Z)", re.DOTALL
+)
+_GEMMA_CALL = re.compile(r"call:\s*([\w.-]+)\s*(\{.*\})", re.DOTALL)
+_GEMMA_STRING = '<|"|>'
+_GEMMA_BOUNDARY = re.compile(r'<\|"\|>|<tool_call\|>')
+_GEMMA_TOKEN = re.compile(
+    r'\s+|(?P<string><\|"\|>.*?<\|"\|>)'
+    r"""|(?P<quoted>"(?:\\.|[^"\\])*"|'[^']*')"""
+    r"""|(?P<bare>[^{}\[\]:,\s"'<>|]+)|[{}\[\]:,]""",
+    re.DOTALL,
+)
+_JSON_SCALAR = re.compile(
+    r"true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
 )
 
 
@@ -61,8 +75,42 @@ def _coerce(value: str, schema_type: Any) -> Any:
         return value
 
 
+def _gemma_arguments(body: str) -> dict[str, Any]:
+    # Normalize bare keys and sentinel-quoted strings, leaving structure validation to JSON.
+    tokens = []
+    position = 0
+    while position < len(body):
+        token = _GEMMA_TOKEN.match(body, position)
+        if token is None:
+            raise ValueError("Invalid Gemma tool arguments")
+        position = token.end()
+        value = token.group()
+        is_key = body[position:].lstrip().startswith(":")
+        if token.lastgroup == "string":
+            # Gemma strings are literal: JSON quotes and backslashes are not escapes here.
+            value = json.dumps(value[len(_GEMMA_STRING) : -len(_GEMMA_STRING)])
+        elif token.lastgroup == "quoted":
+            if not is_key:
+                raise ValueError("Expected a Gemma string delimiter")
+            value = json.dumps(value[1:-1]) if value.startswith("'") else value
+        elif token.lastgroup == "bare":
+            if is_key:
+                value = json.dumps(value)
+            elif not _JSON_SCALAR.fullmatch(value):
+                raise ValueError("Invalid Gemma scalar")
+        tokens.append(value)
+    return json.loads("".join(tokens))
+
+
 def parse_tool_call(body: str, tools: list[dict[str, Any]]) -> ParsedToolCall | None:
     body = body.strip()
+
+    if gemma := _GEMMA_CALL.fullmatch(body):
+        try:
+            arguments = _gemma_arguments(gemma.group(2))
+        except (ValueError, RecursionError):
+            return None
+        return ParsedToolCall(gemma.group(1), json.dumps(arguments))
 
     if function := _FUNCTION.search(body):
         name = function.group(1).strip()
@@ -91,7 +139,7 @@ def parse_tool_call(body: str, tools: list[dict[str, Any]]) -> ParsedToolCall | 
 class ToolCallSplitter:
     """Split a stream of text deltas into answer text and parsed tool calls.
 
-    Matching runs on a buffer, so a `<tool_call>` tag split across deltas is still found.
+    Matching runs on a buffer, so a tool-call tag split across deltas is still found.
     Whitespace that only separates tool calls is dropped, so it doesn't show up as content.
     """
 
@@ -99,6 +147,8 @@ class ToolCallSplitter:
         self.tools = tools
         self.pending = ""
         self.in_call = False
+        self.opening = TOOL_OPEN
+        self.closing = TOOL_CLOSE
         self.blank = ""
         self.calls = 0
 
@@ -107,31 +157,46 @@ class ToolCallSplitter:
 
         while True:
             if self.in_call:
-                end = self.pending.find(TOOL_CLOSE)
+                end = self._call_end()
                 if end == -1:
                     return
                 body = self.pending[:end]
-                self.pending = self.pending[end + len(TOOL_CLOSE) :]
+                self.pending = self.pending[end + len(self.closing) :]
                 self.in_call = False
-                yield from self._call(body, TOOL_CLOSE)
+                yield from self._call(body, self.closing)
                 continue
 
-            start = self.pending.find(TOOL_OPEN)
-            if start == -1:
-                # Hold back a tail that could be the start of `<tool_call>`.
-                cut = len(self.pending) - _prefix_overlap(self.pending, TOOL_OPEN)
+            start = _TOOL_START.search(self.pending)
+            if start is None:
+                # Hold back a tail that could be the start of a tool-call tag.
+                cut = len(self.pending) - max(
+                    _prefix_overlap(self.pending, tag) for tag in _TOOL_TAGS
+                )
                 text, self.pending = self.pending[:cut], self.pending[cut:]
                 yield from self._text(text)
                 return
 
-            text = self.pending[:start]
-            self.pending = self.pending[start + len(TOOL_OPEN) :]
+            text = self.pending[: start.start()]
+            self.opening = start.group()
+            self.closing = _TOOL_TAGS[self.opening]
+            self.pending = self.pending[start.end() :]
             self.in_call = True
             yield from self._text(text)
 
+    def _call_end(self) -> int:
+        if self.opening == TOOL_OPEN:
+            return self.pending.find(self.closing)
+        in_string = False
+        for boundary in _GEMMA_BOUNDARY.finditer(self.pending):
+            if boundary.group() == _GEMMA_STRING:
+                in_string = not in_string
+            elif not in_string:
+                return boundary.start()
+        return -1
+
     def close(self) -> Iterator[str | ParsedToolCall]:
         if self.in_call:
-            # Some models stop on EOS without writing `</tool_call>`.
+            # Some models stop on EOS without writing the closing tag.
             self.in_call = False
             yield from self._call(self.pending, "")
         else:
@@ -155,7 +220,7 @@ class ToolCallSplitter:
         call = parse_tool_call(body, self.tools)
         if call is None:
             # Unparseable: return it as text rather than lose what the model wrote.
-            yield from self._text(f"{TOOL_OPEN}{body}{closing}")
+            yield from self._text(f"{self.opening}{body}{closing}")
             return
         self.blank = ""
         self.calls += 1

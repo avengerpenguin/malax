@@ -3,6 +3,8 @@ from threading import get_ident
 
 import pytest
 from fastapi import HTTPException
+from httpx import Request, Response
+from huggingface_hub.errors import GatedRepoError
 
 from malax import gguf_runner
 from malax.gguf_runner import stream_gguf_generate
@@ -10,6 +12,47 @@ from malax.lm_runner import stream_lm_generate
 from malax.mlx_runtime import ActiveModel
 from malax.server import GenerationResponse, generation_runner
 from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
+
+
+def test_load_gguf_matches_quant_case_insensitively(monkeypatch):
+    import llama_cpp
+
+    loaded = object()
+    downloaded = []
+    monkeypatch.setattr(llama_cpp, "Llama", lambda **kwargs: loaded)
+    monkeypatch.setattr(
+        gguf_runner,
+        "list_repo_files",
+        lambda repo: ["gemma-3-1b-it-q4_0.gguf"],
+    )
+    monkeypatch.setattr(
+        gguf_runner,
+        "hf_hub_download",
+        lambda **kwargs: downloaded.append(kwargs["filename"]) or "weights.gguf",
+    )
+
+    assert gguf_runner.load_gguf("google/gemma", "Q4_0") is loaded
+    assert downloaded == ["gemma-3-1b-it-q4_0.gguf"]
+
+
+def test_load_gguf_reports_gated_repository(monkeypatch):
+    monkeypatch.setattr(
+        gguf_runner,
+        "list_repo_files",
+        lambda repo: ["gemma-3-1b-it-q4_0.gguf"],
+    )
+    request = Request(
+        "GET", "https://huggingface.co/google/gemma/resolve/main/model.gguf"
+    )
+    response = Response(403, request=request)
+
+    def gated_download(**kwargs):
+        raise GatedRepoError("gated", response=response)
+
+    monkeypatch.setattr(gguf_runner, "hf_hub_download", gated_download)
+    with pytest.raises(HTTPException, match="accept its license") as error:
+        gguf_runner.load_gguf("google/gemma", "Q4_0")
+    assert error.value.status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -21,12 +64,12 @@ from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
     ],
 )
 def test_generation_runner_selects_backend(model, image_urls, expected):
-    assert generation_runner(model, image_urls, []) is expected
+    assert generation_runner(model, image_urls) is expected
 
 
 def test_generation_runner_rejects_gguf_image_inputs():
     with pytest.raises(HTTPException, match="GGUF image inputs"):
-        generation_runner("owner/model:Q4_K_M", ["https://example.org/image.jpg"], [])
+        generation_runner("owner/model:Q4_K_M", ["https://example.org/image.jpg"])
 
 
 @pytest.mark.parametrize(
@@ -34,7 +77,15 @@ def test_generation_runner_rejects_gguf_image_inputs():
     [
         ("responses", {"input": "hello"}),
         ("chat/completions", {"messages": [{"role": "user", "content": "hello"}]}),
+        (
+            "chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            },
+        ),
     ],
+    ids=["responses", "chat", "chat-with-tools"],
 )
 def test_gguf_stream_reports_load_error_before_sse(
     http_client, monkeypatch, path, inputs
@@ -48,6 +99,121 @@ def test_gguf_stream_reports_load_error_before_sse(
     )
     assert response.status_code == 404
     assert response.json() == {"detail": "Missing owner/model:Q4_K_M"}
+
+
+@pytest.mark.parametrize("offer_tools", [True, False], ids=["tools", "history-only"])
+def test_gguf_render_prompt_includes_tool_context(offer_tools):
+    class GGUFModel:
+        metadata = {
+            "tokenizer.chat_template": (
+                "{% for tool in tools or [] %}{{ tool.function.description }}\n{% endfor %}"
+                "{% for message in messages %}"
+                "{% for call in message.tool_calls or [] %}"
+                "{{ call.function.name }}: {{ call.function.arguments.city }}\n"
+                "{% endfor %}"
+                "{% if message.role == 'tool' %}"
+                "{{ message.tool_call_id }}: {{ message.content }}\n"
+                "{% endif %}{% endfor %}"
+            )
+        }
+
+        def token_bos(self):
+            return -1
+
+        def token_eos(self):
+            return -1
+
+        def tokenize(self, prompt, **kwargs):
+            return list(prompt)
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 31°C"},
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "get_weather", "description": "Weather"},
+        }
+    ]
+
+    prompt, _ = gguf_runner.render_prompt(
+        GGUFModel(), messages, tools=tools if offer_tools else None
+    )
+
+    assert prompt.splitlines() == [
+        *(["Weather"] if offer_tools else []),
+        "get_weather: Paris",
+        "call_1: Sunny, 31°C",
+    ]
+
+
+def test_gemma_render_prompt_adapts_tools_and_history():
+    class GGUFModel:
+        metadata = {
+            "general.architecture": "gemma3",
+            "tokenizer.chat_template": (
+                "{% for message in messages %}{{ message.role }}: {{ message.content }}\n"
+                "{% endfor %}"
+            ),
+        }
+
+        def token_bos(self):
+            return -1
+
+        def token_eos(self):
+            return -1
+
+        def tokenize(self, prompt, **kwargs):
+            return list(prompt)
+
+    messages = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "What's the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": {"city": "Paris"},
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "Sunny, 31°C"},
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get current weather.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            },
+        }
+    ]
+
+    prompt, _ = gguf_runner.render_prompt(GGUFModel(), messages, tools)
+
+    assert (
+        'assistant: <tool_call>{"name":"get_weather","arguments":{"city": "Paris"}}</tool_call>'
+        in prompt
+    )
+    assert "user: Tool result for call_1: Sunny, 31°C" in prompt
+    assert "Be concise." in prompt
+    assert "Get current weather." in prompt
 
 
 @pytest.mark.asyncio
