@@ -4,6 +4,7 @@ import binascii
 import io
 import itertools
 import json
+import logging
 import os
 import time
 import urllib.parse
@@ -19,16 +20,27 @@ import mlx.core as mx
 import requests
 from anyio import CancelScope
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from huggingface_hub import scan_cache_dir
 from huggingface_hub.utils import CacheNotFound
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartParser
 from starlette.types import Send
 
-from malax.gguf_runner import gguf_file_quant, parse_gguf_model_id, stream_gguf_generate
+from malax.gguf_runner import (
+    gguf_weight_files,
+    list_gguf_weight_files,
+    parse_gguf_model_id,
+    stream_gguf_generate,
+)
 from malax.lm_runner import stream_lm_generate
 from malax.mflux_runner import (
     ImageEditRequest,
@@ -190,6 +202,86 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_REQUEST_ERROR_LOGGER = logging.getLogger("uvicorn.error")
+_MAX_LOG_DETAIL_CHARS = 1024
+_MAX_LOG_MODEL_CHARS = 512
+
+
+def _bounded_log_text(value: Any, limit: int) -> str:
+    if isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, ensure_ascii=True, default=str, separators=(",", ":"))
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _log_request_error(request: Request, status_code: int, **diagnostics: Any) -> None:
+    payload = {
+        "method": _bounded_log_text(request.method, 16),
+        # Exclude the query string, which can contain credentials or user data.
+        "path": _bounded_log_text(request.url.path, 512),
+        "status_code": status_code,
+        **diagnostics,
+    }
+    level = logging.ERROR if status_code >= 500 else logging.WARNING
+    _REQUEST_ERROR_LOGGER.log(
+        level,
+        "HTTP request rejected: %s",
+        json.dumps(payload, ensure_ascii=True, separators=(",", ":")),
+    )
+
+
+def _request_model_diagnostic(request: Request, body: Any = None) -> dict[str, str]:
+    model = getattr(request.state, "model", None)
+    if not isinstance(model, str) and isinstance(body, dict):
+        model = body.get("model")
+    if not isinstance(model, str):
+        return {}
+    return {"model": _bounded_log_text(model, _MAX_LOG_MODEL_CHARS)}
+
+
+def _validation_diagnostics(exc: RequestValidationError) -> list[dict[str, Any]]:
+    errors = exc.errors()
+    diagnostics = []
+    for error in errors[:20]:
+        diagnostics.append(
+            {
+                "loc": [_bounded_log_text(part, 128) for part in error.get("loc", ())],
+                "msg": _bounded_log_text(error.get("msg", ""), 256),
+                "type": _bounded_log_text(error.get("type", ""), 128),
+            }
+        )
+    if len(errors) > len(diagnostics):
+        diagnostics.append({"omitted": len(errors) - len(diagnostics)})
+    return diagnostics
+
+
+@app.exception_handler(StarletteHTTPException)
+async def log_http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+    if exc.status_code >= 400:
+        _log_request_error(
+            request,
+            exc.status_code,
+            detail=_bounded_log_text(exc.detail, _MAX_LOG_DETAIL_CHARS),
+            **_request_model_diagnostic(request),
+        )
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def log_request_validation_error(
+    request: Request, exc: RequestValidationError
+) -> Response:
+    _log_request_error(
+        request,
+        422,
+        errors=_validation_diagnostics(exc),
+        **_request_model_diagnostic(request, exc.body),
+    )
+    return await request_validation_exception_handler(request, exc)
+
 
 def get_active_model(request: Request) -> ActiveModel:
     return request.app.state.active_model
@@ -256,11 +348,15 @@ def list_cached_models_sync(active_name: str | None) -> list[dict[str, Any]]:
             if ".gguf" not in suffixes or ".safetensors" in suffixes:
                 model_ids.append(repo.repo_id)
             if ".gguf" in suffixes and "/" in repo.repo_id:
-                quants = Counter(
-                    quant
-                    for file in files
-                    if (quant := gguf_file_quant(file.as_posix())) is not None
-                )
+                weight_sets = {
+                    weight_set
+                    for revision in repo.revisions
+                    for weight_set in gguf_weight_files(
+                        file.file_path.relative_to(revision.snapshot_path).as_posix()
+                        for file in revision.files
+                    )
+                }
+                quants = Counter(quant for quant, _ in weight_sets if quant is not None)
                 model_ids.extend(
                     f"{repo.repo_id}:{quant}"
                     for quant in sorted(quants)
@@ -475,12 +571,18 @@ async def fetch_images(urls: list[str]) -> list[Image.Image]:
     )
 
 
-def generation_runner(
+async def generation_runner(
     model: str,
     image_urls: list[str],
 ) -> Callable[..., AsyncGenerator[Delta, None]]:
-    if parse_gguf_model_id(model) is None:
+    parsed = parse_gguf_model_id(model)
+    if parsed is None:
         return stream_mlx_generate if image_urls else stream_lm_generate
+    repo, selector = parsed
+    if not selector:
+        weight_sets = await asyncio.to_thread(list_gguf_weight_files, repo)
+        if not weight_sets:
+            return stream_mlx_generate if image_urls else stream_lm_generate
     if image_urls:
         raise HTTPException(400, "GGUF image inputs are not supported yet")
     return stream_gguf_generate
@@ -806,9 +908,12 @@ async def retrieve_model(model: str, active_model: ActiveModelDep):
 
 
 @app.post("/v1/responses")
-async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
+async def responses(
+    request: ResponsesRequest, active_model: ActiveModelDep, http_request: Request
+):
+    http_request.state.model = request.model
     messages, image_urls = to_chat_messages(request)
-    runner = generation_runner(request.model, image_urls)
+    runner = await generation_runner(request.model, image_urls)
     images = await fetch_images(image_urls)
 
     stats = GenerationStats()
@@ -843,8 +948,11 @@ async def responses(request: ResponsesRequest, active_model: ActiveModelDep):
 
 @app.post("/v1/chat/completions")
 async def chat_completions(
-    request: ChatCompletionsRequest, active_model: ActiveModelDep
+    request: ChatCompletionsRequest,
+    active_model: ActiveModelDep,
+    http_request: Request,
 ):
+    http_request.state.model = request.model
     # Validate before fetching images or loading a model, so bad requests fail fast.
     tools = active_tools(request)
     schema = output_schema(request)
@@ -853,7 +961,7 @@ async def chat_completions(
         schema = None
 
     messages, image_urls = chat_to_messages(request)
-    runner = generation_runner(request.model, image_urls)
+    runner = await generation_runner(request.model, image_urls)
     if schema is not None:
         messages = with_format_instruction(messages, schema)
     images = await fetch_images(image_urls)

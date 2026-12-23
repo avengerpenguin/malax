@@ -19,6 +19,10 @@ from malax.mlx_runtime import ActiveModel
 # Inline reasoning delimiters used by models (e.g. Qwen3.x) without a separate reasoning channel.
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
+MESSAGE_START = "<|start|>"
+MESSAGE_OPEN = "<|message|>"
+MESSAGE_END = "<|eom|>"
+_MESSAGE_TOKENS = (MESSAGE_START, MESSAGE_OPEN, MESSAGE_END)
 
 
 @dataclass(frozen=True)
@@ -44,30 +48,69 @@ class ThinkSplitter:
     Whitespace at the start of each section is trimmed, since templates pad around the tags.
     """
 
-    def __init__(self, in_reasoning: bool):
+    def __init__(self, in_reasoning: bool, prompt: str = ""):
         self.in_reasoning = in_reasoning
         self.pending = ""
+        self.in_header = False
+        self.header = ""
+        if prompt:
+            start = prompt.rfind(MESSAGE_START)
+            message = prompt.rfind(MESSAGE_OPEN)
+            if start > message:
+                self.header = prompt[start + len(MESSAGE_START) :].strip()
+                self.in_header = self.header.startswith("assistant")
         self.trim = True
 
     def feed(self, text: str) -> Iterator[Delta]:
         self.pending += text
 
         while True:
-            tag = THINK_CLOSE if self.in_reasoning else THINK_OPEN
-            found = self.pending.find(tag)
-            if found == -1:
-                break
-            yield from self._emit(self.pending[:found])
-            self.pending = self.pending[found + len(tag) :]
-            self.in_reasoning = not self.in_reasoning
-            self.trim = True
+            if self.in_header:
+                found = self.pending.find(MESSAGE_OPEN)
+                if found == -1:
+                    keep = _partial_tag(self.pending, MESSAGE_OPEN)
+                    self.header += self.pending[: len(self.pending) - keep]
+                    self.pending = self.pending[len(self.pending) - keep :]
+                    return
+                self.header += self.pending[:found]
+                self.pending = self.pending[found + len(MESSAGE_OPEN) :]
+                self.in_header = False
+                self.in_reasoning = _is_self_recipient(self.header)
+                self.header = ""
+                self.trim = True
+                continue
 
-        # Hold back a tail that could be the start of the next tag.
-        keep = _partial_tag(self.pending, tag)
-        yield from self._emit(self.pending[: len(self.pending) - keep])
-        self.pending = self.pending[len(self.pending) - keep :]
+            structural = [
+                (self.pending.find(token), token)
+                for token in (*_MESSAGE_TOKENS, THINK_OPEN, THINK_CLOSE)
+            ]
+            structural = [(index, token) for index, token in structural if index >= 0]
+            if structural:
+                found, tag = min(structural, key=lambda item: item[0])
+                yield from self._emit(self.pending[:found])
+                self.pending = self.pending[found + len(tag) :]
+                if tag == MESSAGE_START:
+                    self.in_header = True
+                    self.header = ""
+                elif tag == MESSAGE_END:
+                    self.in_reasoning = False
+                    self.trim = True
+                else:
+                    self.in_reasoning = tag == THINK_OPEN
+                    self.trim = True
+                continue
+
+            tokens = (*_MESSAGE_TOKENS, THINK_OPEN, THINK_CLOSE)
+            keep = max(_partial_tag(self.pending, token) for token in tokens)
+            yield from self._emit(self.pending[: len(self.pending) - keep])
+            self.pending = self.pending[len(self.pending) - keep :]
+            return
 
     def close(self) -> Iterator[Delta]:
+        if self.in_header:
+            self.header += self.pending
+            self.pending = ""
+            return
         yield from self._emit(self.pending)
         self.pending = ""
 
@@ -77,6 +120,15 @@ class ThinkSplitter:
         if text:
             self.trim = False
             yield Delta(text, self.in_reasoning)
+
+
+def _is_self_recipient(header: str) -> bool:
+    header = header.strip()
+    if header.startswith("assistantto=self"):
+        return True
+    if header.startswith("assistant"):
+        header = header[len("assistant") :].lstrip()
+    return any(part == "to=self" for part in header.split())
 
 
 def starts_in_reasoning(prompt: str) -> bool:
@@ -222,7 +274,9 @@ async def stream_mlx_generate(
         prompt = render_prompt(processor, config, messages, len(images), tools)
         # A JSON grammar forbids think tags, so constrained output is always answer.
         splitter = (
-            ThinkSplitter(starts_in_reasoning(prompt)) if schema is None else None
+            ThinkSplitter(starts_in_reasoning(prompt), prompt)
+            if schema is None
+            else None
         )
 
         extra: dict[str, Any] = {}
@@ -245,6 +299,8 @@ async def stream_mlx_generate(
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
+            kv_bits=8,  # start at 8; drop to 4 for huge contexts
+            kv_group_size=64,
             verbose=True,
             **extra,
         )

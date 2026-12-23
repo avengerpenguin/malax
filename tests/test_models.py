@@ -6,8 +6,11 @@ from conftest import MODEL
 ZIMAGE_REPO = "filipstrand/Z-Image-Turbo-mflux-4bit"
 ZIMAGE = f"z_image.ZImage/{ZIMAGE_REPO}"
 GGUF_REPO = "unsloth/Qwen3-0.6B-GGUF"
+QWEN4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 MIXED_REPO = "owner/mixed"
 SPLIT_REPO = "owner/split-only"
+SPLIT_REVISION_REPO = "owner/split-across-revisions"
+PLAIN_GGUF_REPO = "owner/plain-gguf"
 
 
 @pytest.fixture
@@ -35,8 +38,24 @@ def model_cache(tmp_path, monkeypatch):
         "mmproj-F16.gguf",
     )
     cache_files(GGUF_REPO, "Qwen3-0.6B-Q4_K_M.gguf", revision="1" * 40)
+    cache_files(
+        QWEN4_REPO,
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "UD-IQ4_XXS/Qwen4-35B-A3B-UD-IQ4_XXS-00001-of-00002.gguf",
+    )
     cache_files(MIXED_REPO, "model-Q4_K_M.gguf", "model.safetensors")
     cache_files(SPLIT_REPO, "model-Q4_K_M-00001-of-00002.gguf")
+    cache_files(
+        SPLIT_REVISION_REPO,
+        "model-Q4_K_M-00001-of-00002.gguf",
+    )
+    cache_files(
+        SPLIT_REVISION_REPO,
+        "model-Q4_K_M-00002-of-00002.gguf",
+        revision="1" * 40,
+    )
+    cache_files(PLAIN_GGUF_REPO, "weights/model.gguf")
 
     scan_cache_dir = server.scan_cache_dir
     monkeypatch.setattr(server, "scan_cache_dir", lambda: scan_cache_dir(tmp_path))
@@ -55,11 +74,17 @@ def test_gguf_models_include_quant_suffix(client, model_cache):
         f"{GGUF_REPO}:Q4_K_M",
         f"{GGUF_REPO}:Q8_0",
     ]
+    assert [model.id for model in models.data if model.repo_id == QWEN4_REPO] == [
+        f"{QWEN4_REPO}:UD-IQ4_XS",
+    ]
     assert [model.id for model in models.data if model.repo_id == MIXED_REPO] == [
         MIXED_REPO,
         f"{MIXED_REPO}:Q4_K_M",
     ]
     assert not any(model.repo_id == SPLIT_REPO for model in models.data)
+    assert not any(model.repo_id == SPLIT_REVISION_REPO for model in models.data)
+    assert not any(model.repo_id == PLAIN_GGUF_REPO for model in models.data)
+    assert not any(model.id.endswith(":None") for model in models.data)
 
 
 def test_retrieve_active_gguf_quant(http_client, model_cache, server, monkeypatch):

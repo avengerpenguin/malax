@@ -9,13 +9,31 @@ from typing import Any
 
 TOOL_OPEN = "<tool_call>"
 TOOL_CLOSE = "</tool_call>"
-_TOOL_TAGS = {TOOL_OPEN: TOOL_CLOSE, "<|tool_call>": "<tool_call|>"}
-_TOOL_START = re.compile("|".join(re.escape(tag) for tag in _TOOL_TAGS))
+_ATEM_OPEN = "atem:function_calls"
+_ATEM_CLOSE = "</atem:function_calls>"
+_TOOL_TAGS = {
+    TOOL_OPEN: TOOL_CLOSE,
+    "<|tool_call>": "<tool_call|>",
+    f"<{_ATEM_OPEN}>": _ATEM_CLOSE,
+    _ATEM_OPEN: _ATEM_CLOSE,
+}
+_TOOL_START = re.compile(
+    "|".join(
+        rf"(?<!<){re.escape(tag)}" if tag == _ATEM_OPEN else re.escape(tag)
+        for tag in _TOOL_TAGS
+    )
+)
 
 # A function block must be closed, so a call cut off by max_tokens is never mistaken for a complete one.
 _FUNCTION = re.compile(r"<function=([^>]+)>(.*?)</function>", re.DOTALL)
 _PARAMETER = re.compile(
     r"<parameter=([^>]+)>(.*?)(?:</parameter>|(?=<parameter=)|\Z)", re.DOTALL
+)
+_ATEM_INVOKE = re.compile(
+    r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)</atem:invoke>', re.DOTALL
+)
+_ATEM_PARAMETER = re.compile(
+    r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)</atem:parameter>', re.DOTALL
 )
 _GEMMA_CALL = re.compile(r"call:\s*([\w.-]+)\s*(\{.*\})", re.DOTALL)
 _GEMMA_STRING = '<|"|>'
@@ -118,7 +136,24 @@ def parse_tool_call(body: str, tools: list[dict[str, Any]]) -> ParsedToolCall | 
             key.strip(): _coerce(value.strip(), _schema_type(tools, name, key.strip()))
             for key, value in _PARAMETER.findall(function.group(2))
         }
+        # Qwen4 sometimes puts the entire object in one XML parameter named arguments.
+        wrapped = arguments.get("arguments")
+        if set(arguments) == {"arguments"} and isinstance(wrapped, dict):
+            for tool in tools:
+                function = tool["function"]
+                if function["name"] != name:
+                    continue
+                properties = (function.get("parameters") or {}).get("properties", {})
+                if (
+                    "arguments" not in properties
+                    and wrapped.keys() <= properties.keys()
+                ):
+                    arguments = wrapped
+                break
         return ParsedToolCall(name, json.dumps(arguments))
+
+    if body.startswith(_ATEM_OPEN):
+        return None
 
     try:
         data = json.loads(body)
@@ -163,7 +198,10 @@ class ToolCallSplitter:
                 body = self.pending[:end]
                 self.pending = self.pending[end + len(self.closing) :]
                 self.in_call = False
-                yield from self._call(body, self.closing)
+                if self.closing == _ATEM_CLOSE:
+                    yield from self._atem_calls(body)
+                else:
+                    yield from self._call(body, self.closing)
                 continue
 
             start = _TOOL_START.search(self.pending)
@@ -184,7 +222,7 @@ class ToolCallSplitter:
             yield from self._text(text)
 
     def _call_end(self) -> int:
-        if self.opening == TOOL_OPEN:
+        if self.closing in (TOOL_CLOSE, _ATEM_CLOSE):
             return self.pending.find(self.closing)
         in_string = False
         for boundary in _GEMMA_BOUNDARY.finditer(self.pending):
@@ -196,6 +234,11 @@ class ToolCallSplitter:
 
     def close(self) -> Iterator[str | ParsedToolCall]:
         if self.in_call:
+            if self.closing == _ATEM_CLOSE:
+                yield from self._text(f"{self.opening}{self.pending}")
+                self.in_call = False
+                self.pending = ""
+                return
             # Some models stop on EOS without writing the closing tag.
             self.in_call = False
             yield from self._call(self.pending, "")
@@ -225,6 +268,32 @@ class ToolCallSplitter:
         self.blank = ""
         self.calls += 1
         yield call
+
+    def _atem_calls(self, body: str) -> Iterator[str | ParsedToolCall]:
+        position = 0
+        calls = []
+        for invoke in _ATEM_INVOKE.finditer(body):
+            if body[position : invoke.start()].strip():
+                calls = []
+                break
+            name, parameters = invoke.groups()
+            arguments = {
+                key: _coerce(value.strip(), _schema_type(self.tools, name, key))
+                for key, value in _ATEM_PARAMETER.findall(parameters)
+            }
+            if len(_ATEM_PARAMETER.findall(parameters)) != len(
+                re.findall(r"<atem:parameter\b", parameters)
+            ):
+                calls = []
+                break
+            calls.append(ParsedToolCall(name, json.dumps(arguments)))
+            position = invoke.end()
+        if not calls or body[position:].strip():
+            yield from self._text(f"{self.opening}{body}{self.closing}")
+            return
+        self.blank = ""
+        self.calls += len(calls)
+        yield from calls
 
 
 def split_tool_calls(

@@ -25,7 +25,7 @@ dependencies = [
 [project.optional-dependencies]
 gguf = [
     "huggingface-hub",
-    "llama-cpp-python>=0.3.38,<0.4",
+    "llama-cpp-python @ git+https://github.com/abetlen/llama-cpp-python@c4efd1b38fdf97a6c6c132ae5fa8c80f6bfbd400",
     "transformers",
 ]
 test = [
@@ -38,3 +38,7 @@ test = [
 [tool.pytest]
 addopts = ["--pikachu"]
 testpaths = ["tests"]
+markers = [
+    "slow: tests that load real models",
+    "local_only: tests requiring local resources, excluded from GitHub Actions",
+]

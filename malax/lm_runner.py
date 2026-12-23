@@ -72,7 +72,9 @@ async def stream_lm_generate(
         try:
             prompt = render_prompt(tokenizer, messages, tools)
             splitter = (
-                ThinkSplitter(starts_in_reasoning(prompt)) if schema is None else None
+                ThinkSplitter(starts_in_reasoning(prompt), prompt)
+                if schema is None
+                else None
             )
 
             extra: dict[str, Any] = {}
@@ -112,6 +114,8 @@ async def stream_lm_generate(
                     top_p=top_p if top_p is not None else 0.0,
                 ),
                 prompt_progress_callback=report_prompt_progress,
+                kv_bits=8,  # start at 8; drop to 4 for huge contexts
+                kv_group_size=64,
                 **extra,
             )
         finally:

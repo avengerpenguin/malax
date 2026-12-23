@@ -57,6 +57,33 @@ def test_calls_tool(client, model):
     assert "tool_call" not in (choice.message.content or "")
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
+        "mlx-community/Qwen4-35B-A3B-3bit",
+    ],
+)
+@pytest.mark.local_only
+@pytest.mark.parametrize("stream", [False, True], ids=["batch", "stream"])
+def test_calls_tool_large_models(client, model, stream):
+    response = create(
+        client, model, messages=ASK_WEATHER, tools=[WEATHER], stream=stream
+    )
+    if stream:
+        content = assert_weather_stream(response)
+    else:
+        choice = response.choices[0]
+        assert choice.finish_reason == "tool_calls", choice
+        [call] = choice.message.tool_calls
+        assert call.id and call.type == "function"
+        assert_weather_call(call.function.name, call.function.arguments)
+        content = choice.message.content or ""
+
+    for marker in ("tool_call", "atem:", "to=self", "<|", "<think>", "</think>"):
+        assert marker not in content
+
+
 def test_answers_directly_when_no_tool_is_needed(client, tool_model):
     choice = create(
         client,
@@ -108,28 +135,36 @@ def test_uses_tool_result(client, tool_model):
 
 
 def test_stream_tool_call(client, tool_model):
+    assert_weather_stream(
+        create(client, tool_model, messages=ASK_WEATHER, tools=[WEATHER], stream=True)
+    )
+
+
+def assert_weather_stream(chunks):
     calls: dict[int, dict[str, str]] = {}
     content = ""
     finish_reasons = []
 
-    for chunk in create(
-        client, tool_model, messages=ASK_WEATHER, tools=[WEATHER], stream=True
-    ):
+    for chunk in chunks:
         if not chunk.choices:
             continue
         choice = chunk.choices[0]
         content += choice.delta.content or ""
         for tc in choice.delta.tool_calls or []:
-            entry = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+            entry = calls.setdefault(
+                tc.index, {"id": "", "type": "", "name": "", "arguments": ""}
+            )
             entry["id"] = tc.id or entry["id"]
+            entry["type"] = tc.type or entry["type"]
             if tc.function:
                 entry["name"] += tc.function.name or ""
                 entry["arguments"] += tc.function.arguments or ""
         if choice.finish_reason:
             finish_reasons.append(choice.finish_reason)
 
-    assert finish_reasons == ["tool_calls"]
+    assert finish_reasons == ["tool_calls"], (finish_reasons, content)
     [call] = calls.values()
-    assert call["id"]
+    assert call["id"] and call["type"] == "function"
     assert_weather_call(call["name"], call["arguments"])
     assert "tool_call" not in content
+    return content

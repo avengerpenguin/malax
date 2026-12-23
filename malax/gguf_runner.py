@@ -3,14 +3,14 @@
 import json
 import re
 from codecs import getincrementaldecoder
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Iterable
 from contextlib import closing
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope
 from fastapi import HTTPException
-from huggingface_hub import hf_hub_download, list_repo_files
+from huggingface_hub import hf_hub_download, list_repo_files, snapshot_download
 from huggingface_hub.errors import (
     GatedRepoError,
     HfHubHTTPError,
@@ -30,62 +30,202 @@ from malax.vlm_runner import (
 if TYPE_CHECKING:
     from llama_cpp import Llama
 
-_QUANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]*")
-_SHARD = re.compile(r"-[0-9]+-of-[0-9]+$")
+_QUANT = re.compile(r"(?:UD-)?[A-Za-z0-9][A-Za-z0-9_]*", re.IGNORECASE)
+_SHARD = re.compile(r"-(?P<index>[0-9]+)-of-(?P<count>[0-9]+)$")
 _PROJECTOR = re.compile(r"(?:^|[-_.])mmproj(?:[-_.]|$)", re.IGNORECASE)
+_SIDECAR = re.compile(
+    r"(?:^|[-_.])(?:adapter|draft|mtp|projector|vision[-_]projector)(?:[-_.]|$)",
+    re.IGNORECASE,
+)
+_DEFAULT_QUANTS = ("Q4_K_M", "Q4_K", "Q8_0")
 
 
 def parse_gguf_model_id(model_name: str) -> tuple[str, str] | None:
-    """Return (repo, quant) for GGUF; a bare model ID keeps the MLX path."""
+    """Return (repo, selector), allowing repository-only default selection."""
     repo, separator, quant = model_name.partition(":")
-    if not separator:
+    if repo.count("/") != 1:
+        if separator:
+            raise HTTPException(
+                400, "Expected a Hugging Face model ID of the form owner/repo[:tag]"
+            )
         return None
-    if repo.count("/") != 1 or not _QUANT.fullmatch(quant):
-        raise HTTPException(
-            400, "Expected a GGUF model ID of the form owner/repo:quant"
-        )
     try:
         validate_repo_id(repo)
     except HFValidationError as exc:
-        raise HTTPException(400, "Invalid Hugging Face GGUF repository ID") from exc
-    return repo, quant
+        if not separator:
+            return None
+        raise HTTPException(
+            400, "Invalid Hugging Face repository ID in model identifier"
+        ) from exc
+    return repo, quant if separator else ""
 
 
 def gguf_file_quant(filename: str) -> str | None:
     """Extract the selector suffix of a standalone GGUF weight file."""
     path = PurePosixPath(filename)
     stem = path.stem
-    if path.suffix != ".gguf" or _SHARD.search(stem) or _PROJECTOR.search(stem):
+    if (
+        path.suffix.casefold() != ".gguf"
+        or _SHARD.search(stem)
+        or _is_gguf_sidecar(stem)
+    ):
         return None
     prefix, _, quant = stem.rpartition("-")
     if prefix and _QUANT.fullmatch(quant):
+        if prefix.casefold().endswith("-ud"):
+            prefix = prefix[:-3]
+            if not prefix:
+                return None
+            quant = f"UD-{quant}"
         return quant
     return None
 
 
-def load_gguf(repo: str, quant: str) -> "Llama":
+def _is_gguf_sidecar(stem: str) -> bool:
+    return bool(_PROJECTOR.search(stem) or _SIDECAR.search(stem))
+
+
+def _is_gguf_weight_file(filename: str) -> bool:
+    path = PurePosixPath(filename)
+    return path.suffix.casefold() == ".gguf" and not _is_gguf_sidecar(path.stem)
+
+
+def _matches_selector(filename: str, selector: str) -> bool:
+    """Match a literal llama.cpp tag token, not a regular expression."""
+    haystack = filename.casefold()
+    needle = selector.casefold()
+    offset = 0
+    while (index := haystack.find(needle, offset)) >= 0:
+        end = index + len(needle)
+        if (index == 0 or haystack[index - 1] in "-./") and (
+            end == len(haystack) or haystack[end] in "-."
+        ):
+            return True
+        offset = index + 1
+    return False
+
+
+def gguf_weight_files(
+    filenames: Iterable[str],
+) -> list[tuple[str | None, tuple[str, ...]]]:
+    """Return model GGUF selectors and standalone or complete split weight files."""
+    candidates: list[tuple[int, str | None, tuple[str, ...]]] = []
+    shard_groups: dict[
+        tuple[str, str, int], tuple[int, str | None, dict[int, str] | None]
+    ] = {}
+
+    for order, filename in enumerate(filenames):
+        path = PurePosixPath(filename)
+        stem = path.stem
+        shard = _SHARD.search(stem) if _is_gguf_weight_file(filename) else None
+        if shard:
+            base_stem = stem[: shard.start()]
+            quant = gguf_file_quant(f"{base_stem}.gguf")
+            if len(shard.group("index")) != 5 or len(shard.group("count")) != 5:
+                continue
+            index = int(shard.group("index"))
+            count = int(shard.group("count"))
+            if count < 2 or index > count:
+                continue
+
+            key = (path.parent.as_posix(), base_stem, count)
+            group = shard_groups.get(key)
+            if group is None:
+                shard_groups[key] = (order, quant, {index: filename})
+            else:
+                first_order, group_quant, shards = group
+                if shards is None or index in shards:
+                    shard_groups[key] = (first_order, group_quant, None)
+                else:
+                    shards[index] = filename
+            continue
+
+        if _is_gguf_weight_file(filename):
+            candidates.append((order, gguf_file_quant(filename), (filename,)))
+
+    for (_, _, count), (order, quant, shards) in shard_groups.items():
+        if shards is None or len(shards) != count:
+            continue
+        if any(index not in shards for index in range(1, count + 1)):
+            continue
+        candidates.append(
+            (order, quant, tuple(shards[index] for index in range(1, count + 1)))
+        )
+
+    return [
+        (selector, files)
+        for _, selector, files in sorted(candidates, key=lambda item: item[0])
+    ]
+
+
+def list_gguf_weight_files(repo: str) -> list[tuple[str | None, tuple[str, ...]]]:
+    """List complete model weight sets, translating Hugging Face errors for routes."""
     try:
-        from llama_cpp import Llama
+        return gguf_weight_files(list_repo_files(repo))
+    except GatedRepoError as exc:
+        raise HTTPException(
+            403,
+            f"Access to gated GGUF repository '{repo}' is restricted; accept its license and authenticate with Hugging Face",
+        ) from exc
+    except RepositoryNotFoundError as exc:
+        raise HTTPException(404, f"Hugging Face repository '{repo}' not found") from exc
+    except (HfHubHTTPError, OSError, RuntimeError) as exc:
+        raise HTTPException(502, f"Could not list GGUF weights in '{repo}'") from exc
+
+
+def select_gguf_weight_files(
+    weight_sets: list[tuple[str | None, tuple[str, ...]]], selector: str = ""
+) -> tuple[str, ...] | None:
+    """Choose the first matching file set, or llama.cpp's default quant preference."""
+    if selector:
+        return next(
+            (
+                files
+                for _, files in weight_sets
+                if any(_matches_selector(filename, selector) for filename in files)
+            ),
+            None,
+        )
+
+    for preferred in _DEFAULT_QUANTS:
+        preferred_set = next(
+            (
+                files
+                for _, files in weight_sets
+                if any(_matches_selector(filename, preferred) for filename in files)
+            ),
+            None,
+        )
+        if preferred_set is not None:
+            return preferred_set
+    return weight_sets[0][1] if weight_sets else None
+
+
+def load_gguf(repo: str, quant: str = "") -> "Llama":
+    try:
+        from malax.llama_binding import BindingConfigurationError, EngramLlama
     except (ImportError, OSError, RuntimeError) as exc:
         raise HTTPException(
             501, "GGUF support requires a working llama-cpp-python install"
         ) from exc
 
-    suffix = f"-{quant}.gguf"
+    selector = quant
     try:
-        matches = sorted(
-            f
-            for f in list_repo_files(repo)
-            if (file_quant := gguf_file_quant(f)) is not None
-            and file_quant.casefold() == quant.casefold()
-        )
-        if not matches:
-            raise HTTPException(404, f"No GGUF file ending in '{suffix}' in '{repo}'")
-        if len(matches) != 1:
-            raise HTTPException(
-                400, f"Multiple GGUF files ending in '{suffix}' in '{repo}'"
+        filenames = select_gguf_weight_files(list_gguf_weight_files(repo), selector)
+        if filenames is None:
+            detail = (
+                f"No GGUF weight file matching tag '{selector}' in '{repo}'"
+                if selector
+                else f"No GGUF model weights found in '{repo}'"
             )
-        path = hf_hub_download(repo_id=repo, filename=matches[0])
+            raise HTTPException(404, detail)
+        if len(filenames) > 1:
+            snapshot_path = snapshot_download(
+                repo_id=repo, allow_patterns=list(filenames)
+            )
+            path = str(Path(snapshot_path).joinpath(*PurePosixPath(filenames[0]).parts))
+        else:
+            path = hf_hub_download(repo_id=repo, filename=filenames[0])
     except GatedRepoError as exc:
         raise HTTPException(
             403,
@@ -97,9 +237,22 @@ def load_gguf(repo: str, quant: str) -> "Llama":
         raise HTTPException(502, f"Could not resolve GGUF weights in '{repo}'") from exc
 
     try:
-        return Llama(model_path=path, n_gpu_layers=-1, n_ctx=8192, verbose=False)
+        return EngramLlama(
+            model_path=path,
+            n_gpu_layers=-1,
+            n_ctx=65_536,
+            use_mmap=True,
+            use_mlock=False,
+            verbose=False,
+        )
+    except BindingConfigurationError as exc:
+        raise HTTPException(
+            501, f"Installed llama-cpp-python cannot configure GGUF loading: {exc}"
+        ) from exc
     except (OSError, RuntimeError, ValueError) as exc:
-        raise HTTPException(500, f"Could not load GGUF weights '{matches[0]}'") from exc
+        raise HTTPException(
+            500, f"Could not load GGUF weights '{filenames[0]}'"
+        ) from exc
 
 
 def render_prompt(
@@ -249,7 +402,9 @@ def generate_gguf(
             raise HTTPException(400, f"Unsupported GGUF JSON schema: {exc}") from exc
 
     # Constrained output is answer text even if the template opened a think block.
-    splitter = ThinkSplitter(starts_in_reasoning(prompt)) if schema is None else None
+    splitter = (
+        ThinkSplitter(starts_in_reasoning(prompt), prompt) if schema is None else None
+    )
     decoder = getincrementaldecoder("utf-8")(errors="replace")
     stats.finish_reason = "length"
     generated = model.generate(
@@ -294,7 +449,7 @@ async def stream_gguf_generate(
 ) -> AsyncGenerator[Delta, None]:
     parsed = parse_gguf_model_id(model_name)
     if parsed is None:
-        raise HTTPException(400, "GGUF requires a quant in owner/repo:quant")
+        raise HTTPException(400, "GGUF requires a Hugging Face repository ID")
     if images:
         raise HTTPException(400, "GGUF image inputs are not supported yet")
     if max_tokens <= 0:
