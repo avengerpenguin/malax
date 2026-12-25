@@ -6,6 +6,7 @@ import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
@@ -38,6 +39,14 @@ def memory_stats() -> str:
     )
 
 
+@dataclass
+class PromptCacheSlot:
+    key: str
+    backend: str
+    tokens: tuple[int, ...]
+    state: Any | None = None
+
+
 class ActiveModel:
     """Holds at most one model in memory at a time."""
 
@@ -48,6 +57,7 @@ class ActiveModel:
         self.backend: str | None = None
         self.model: Any | None = None
         self.cleanup: Callable[[Any], None] | None = None
+        self.prompt_cache: PromptCacheSlot | None = None
         self.lock = asyncio.Lock()
         self.waiting_requests: int = 0
 
@@ -112,6 +122,8 @@ class ActiveModel:
 
     async def unload(self):
         if self.model is None:
+            if self.prompt_cache is not None:
+                await self.run(setattr, self, "prompt_cache", None)
             return
 
         print(f"Unloading model: {self.name} ({memory_stats()})")
@@ -119,6 +131,7 @@ class ActiveModel:
         if (cleanup := self.cleanup) is not None:
 
             def close_and_clear():
+                self.prompt_cache = None
                 cleanup(self.model)
                 self.model = self.name = self.backend = self.cleanup = None
 
@@ -138,7 +151,11 @@ class ActiveModel:
         self.name = None
         self.backend = None
 
-        await self.run(clear_mlx_cache_sync)
+        def clear_cache_and_collect():
+            self.prompt_cache = None
+            clear_mlx_cache_sync()
+
+        await self.run(clear_cache_and_collect)
 
         if ref is not None and (leaked := ref()) is not None:
             holders = [type(r).__name__ for r in gc.get_referrers(leaked)]

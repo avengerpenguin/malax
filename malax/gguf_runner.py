@@ -18,7 +18,7 @@ from huggingface_hub.errors import (
 )
 from huggingface_hub.utils import HFValidationError, validate_repo_id
 
-from malax.mlx_runtime import ActiveModel
+from malax.mlx_runtime import ActiveModel, PromptCacheSlot
 from malax.vlm_runner import (
     Delta,
     GenerationStats,
@@ -363,6 +363,62 @@ def _gemma_messages(
     return converted
 
 
+def _normalize_prompt_cache_key(key: str | None) -> str | None:
+    if key is None:
+        return None
+    key = key.strip()
+    return None if not key or key.lower() == "none" else key
+
+
+def _invalidate_prompt_cache(active_model: ActiveModel, key: str | None) -> None:
+    slot = getattr(active_model, "prompt_cache", None)
+    if key is None or (
+        slot is not None and (slot.key != key or slot.backend != "gguf")
+    ):
+        active_model.prompt_cache = None
+
+
+def _prompt_suffix(
+    model: Any,
+    active_model: ActiveModel | None,
+    key: str | None,
+    tokens: list[int],
+) -> tuple[list[int], bool, int]:
+    slot = getattr(active_model, "prompt_cache", None)
+    reused_tokens = 0
+    suffix = tokens
+    reset = True
+    if (
+        key is not None
+        and slot is not None
+        and slot.key == key
+        and slot.backend == "gguf"
+        and slot.tokens
+    ):
+        common = 0
+        for old, new in zip(slot.tokens, tokens):
+            if old != new:
+                break
+            common += 1
+        prefix = min(common, max(len(tokens) - 1, 0))
+        trim = getattr(model, "trim_prompt_suffix", None)
+        if prefix and trim is not None:
+            try:
+                trimmed = trim(prefix)
+            except Exception:  # noqa: BLE001 - rejected trimming falls back cold.
+                trimmed = False
+            if trimmed:
+                reused_tokens = prefix
+                suffix = tokens[prefix:]
+                reset = False
+
+    if active_model is not None:
+        # The single native context is now either trimmed or about to be reset.
+        # A new prompt checkpoint is published only after generation completes.
+        active_model.prompt_cache = None
+    return suffix, reset, reused_tokens
+
+
 def generate_gguf(
     model: "Llama",
     *,
@@ -373,11 +429,14 @@ def generate_gguf(
     top_p: float | None,
     schema: dict[str, Any] | None,
     stats: GenerationStats,
+    prompt_cache_key: str | None = None,
+    active_model: ActiveModel | None = None,
 ) -> Generator[Delta, None, None]:
     from llama_cpp import LlamaGrammar, llama_vocab_is_eog
 
     prompt, tokens = render_prompt(model, messages, tools)
     stats.prompt_tokens = len(tokens)
+    stats.cached_tokens = 0
     remaining = model.n_ctx() - stats.prompt_tokens
     if remaining <= 0:
         raise HTTPException(
@@ -407,18 +466,27 @@ def generate_gguf(
     )
     decoder = getincrementaldecoder("utf-8")(errors="replace")
     stats.finish_reason = "length"
+    key = _normalize_prompt_cache_key(prompt_cache_key)
+    generation_tokens, reset, reused_tokens = _prompt_suffix(
+        model, active_model, key, tokens
+    )
     generated = model.generate(
-        tokens,
+        generation_tokens,
         temp=temperature if temperature is not None else 0.0,
         top_p=top_p if top_p is not None else 1.0,
         top_k=0,
         min_p=0.0,
         repeat_penalty=1.0,
         grammar=grammar,
+        reset=reset,
     )
+    suffix_evaluated = False
     with closing(generated):
         for _ in range(min(max_tokens, remaining)):
             token = next(generated, None)
+            if reused_tokens and not suffix_evaluated:
+                stats.cached_tokens = reused_tokens
+                suffix_evaluated = True
             # Match llama-cpp's completion usage: end-of-generation tokens are not billed.
             if token is None or llama_vocab_is_eog(model._model.vocab, token):
                 stats.finish_reason = "stop"
@@ -432,6 +500,12 @@ def generate_gguf(
         yield from splitter.feed(text) if splitter else [Delta(text)]
     if splitter:
         yield from splitter.close()
+    if key is not None and active_model is not None:
+        active_model.prompt_cache = PromptCacheSlot(
+            key=key,
+            backend="gguf",
+            tokens=tuple(tokens),
+        )
 
 
 async def stream_gguf_generate(
@@ -444,6 +518,7 @@ async def stream_gguf_generate(
     messages: list[dict[str, Any]],
     images: list[Any],
     stats: GenerationStats,
+    prompt_cache_key: str | None = None,
     tools: list[dict[str, Any]] | None = None,
     schema: dict[str, Any] | None = None,
 ) -> AsyncGenerator[Delta, None]:
@@ -456,6 +531,7 @@ async def stream_gguf_generate(
         raise HTTPException(400, "GGUF max tokens must be positive")
 
     repo, quant = parsed
+    cache_key = _normalize_prompt_cache_key(prompt_cache_key)
     async with active_model.session():
         model = await active_model.load(
             model_name,
@@ -463,6 +539,7 @@ async def stream_gguf_generate(
             backend="gguf",
             cleanup=lambda model: model.close(),
         )
+        await active_model.run(_invalidate_prompt_cache, active_model, cache_key)
         chunks = generate_gguf(
             model,
             messages=messages,
@@ -472,6 +549,8 @@ async def stream_gguf_generate(
             top_p=top_p,
             schema=schema,
             stats=stats,
+            prompt_cache_key=cache_key,
+            active_model=active_model,
         )
         try:
             while (chunk := await active_model.run(next, chunks, None)) is not None:

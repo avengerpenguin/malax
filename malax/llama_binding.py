@@ -54,6 +54,20 @@ def _configure_model_params(params: Any) -> tuple[Any, bytes, int]:
 class EngramLlama(Llama):
     """Llama loader configured for mmap-backed Qwen4 Engram tensors."""
 
+    def trim_prompt_suffix(self, prefix_tokens: int) -> bool:
+        if prefix_tokens <= 0 or prefix_tokens > self.n_tokens:
+            return False
+        if prefix_tokens < self.n_tokens:
+            try:
+                removed = self._ctx.kv_cache_seq_rm(-1, prefix_tokens, -1)
+            except Exception:  # noqa: BLE001 - unsupported trimming is a cold miss.
+                return False
+            if not removed:
+                return False
+        self.n_tokens = prefix_tokens
+        self._requires_eval = True
+        return True
+
     @property
     def model_params(self):
         return self._engram_model_params

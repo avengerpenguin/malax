@@ -44,6 +44,24 @@ def client(http_client):
 class Result:
     text: str
     truncated: bool
+    cached_tokens: int = 0
+    input_tokens: int = 0
+
+
+def _usage_value(usage, name, default=0):
+    if usage is None:
+        return default
+    if isinstance(usage, dict):
+        return usage.get(name, default)
+    return getattr(usage, name, default)
+
+
+def _result_usage(usage, input_name, details_name):
+    details = _usage_value(usage, details_name, None)
+    return (
+        _usage_value(usage, input_name) or 0,
+        _usage_value(details, "cached_tokens") or 0,
+    )
 
 
 class ResponsesAPI:
@@ -58,6 +76,12 @@ class ResponsesAPI:
             {"type": "input_image", "image_url": image_url},
         ]
 
+    def _input(self, user, image_url, history):
+        return [
+            *[{"role": role, "content": text} for role, text in history or []],
+            {"role": "user", "content": self._content(user, image_url)},
+        ]
+
     def create(
         self,
         *,
@@ -65,27 +89,46 @@ class ResponsesAPI:
         model=MODEL,
         system=None,
         image_url=None,
+        history=None,
         max_tokens=DEFAULT_MAX_TOKENS,
+        prompt_cache_key="none",
         **sampling,
     ) -> Result:
         kwargs = {"max_output_tokens": max_tokens} if max_tokens is not None else {}
         r = self.client.responses.create(
             model=model,
             instructions=system,
-            input=[{"role": "user", "content": self._content(user, image_url)}],
+            input=self._input(user, image_url, history),
+            prompt_cache_key=prompt_cache_key,
             **kwargs,
             **sampling,
         )
-        return Result(text=r.output_text, truncated=r.status == "incomplete")
+        input_tokens, cached_tokens = _result_usage(
+            getattr(r, "usage", None), "input_tokens", "input_tokens_details"
+        )
+        return Result(
+            text=r.output_text,
+            truncated=r.status == "incomplete",
+            cached_tokens=cached_tokens,
+            input_tokens=input_tokens,
+        )
 
     def stream(
-        self, *, user, model=MODEL, max_tokens=DEFAULT_MAX_TOKENS, **sampling
+        self,
+        *,
+        user,
+        model=MODEL,
+        history=None,
+        max_tokens=DEFAULT_MAX_TOKENS,
+        prompt_cache_key="none",
+        **sampling,
     ) -> str:
         kwargs = {"max_output_tokens": max_tokens} if max_tokens is not None else {}
         events = self.client.responses.create(
             model=model,
-            input=[{"role": "user", "content": user}],
+            input=self._input(user, None, history),
             stream=True,
+            prompt_cache_key=prompt_cache_key,
             **kwargs,
             **sampling,
         )
@@ -98,7 +141,7 @@ class ChatCompletionsAPI:
     def __init__(self, client):
         self.client = client
 
-    def _messages(self, user, system, image_url):
+    def _messages(self, user, system, image_url, history=None):
         content = (
             user
             if image_url is None
@@ -108,7 +151,10 @@ class ChatCompletionsAPI:
             ]
         )
         system_msg = [{"role": "system", "content": system}] if system else []
-        return [*system_msg, {"role": "user", "content": content}]
+        history_messages = [
+            {"role": role, "content": text} for role, text in history or []
+        ]
+        return [*system_msg, *history_messages, {"role": "user", "content": content}]
 
     def create(
         self,
@@ -117,29 +163,47 @@ class ChatCompletionsAPI:
         model=MODEL,
         system=None,
         image_url=None,
+        history=None,
         max_tokens=DEFAULT_MAX_TOKENS,
+        prompt_cache_key="none",
         **sampling,
     ) -> Result:
         kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
         c = self.client.chat.completions.create(
             model=model,
-            messages=self._messages(user, system, image_url),
+            messages=self._messages(user, system, image_url, history),
+            prompt_cache_key=prompt_cache_key,
             **kwargs,
             **sampling,
         )
         choice = c.choices[0]
         return Result(
-            text=choice.message.content, truncated=choice.finish_reason == "length"
+            text=choice.message.content,
+            truncated=choice.finish_reason == "length",
+            cached_tokens=_usage_value(
+                _usage_value(getattr(c, "usage", None), "prompt_tokens_details", None),
+                "cached_tokens",
+            )
+            or 0,
+            input_tokens=_usage_value(getattr(c, "usage", None), "prompt_tokens") or 0,
         )
 
     def stream(
-        self, *, user, model=MODEL, max_tokens=DEFAULT_MAX_TOKENS, **sampling
+        self,
+        *,
+        user,
+        model=MODEL,
+        history=None,
+        max_tokens=DEFAULT_MAX_TOKENS,
+        prompt_cache_key="none",
+        **sampling,
     ) -> str:
         kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
         chunks = self.client.chat.completions.create(
             model=model,
-            messages=self._messages(user, None, None),
+            messages=self._messages(user, None, None, history),
             stream=True,
+            prompt_cache_key=prompt_cache_key,
             **kwargs,
             **sampling,
         )

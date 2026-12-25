@@ -140,6 +140,7 @@ def starts_in_reasoning(prompt: str) -> bool:
 class GenerationStats:
     tokens: int = 0
     prompt_tokens: int = 0
+    cached_tokens: int = 0
     finish_reason: str | None = None
 
     def truncated(self, limit: int) -> bool:

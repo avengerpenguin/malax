@@ -81,6 +81,7 @@ class ResponsesRequest(BaseModel):
     model: str
     input: str | list[InputMessage]
     instructions: str | None = None
+    prompt_cache_key: str | None = None
     max_output_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float | None = None
     top_p: float | None = None
@@ -162,6 +163,7 @@ class ChatResponseFormat(BaseModel):
 class ChatCompletionsRequest(BaseModel):
     model: str
     messages: list[ChatMessage]
+    prompt_cache_key: str | None = None
     # Legacy clients send max_tokens; newer SDKs send max_completion_tokens.
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
@@ -588,6 +590,13 @@ async def generation_runner(
     return stream_gguf_generate
 
 
+def normalize_prompt_cache_key(key: str | None) -> str | None:
+    if key is None:
+        return None
+    key = key.strip()
+    return None if not key or key.lower() == "none" else key
+
+
 @asynccontextmanager
 async def closing_stream(chunks: AsyncGenerator):
     try:
@@ -645,6 +654,7 @@ def response_object(
     response_id: str,
     message_id: str,
     reasoning_id: str,
+    stats: GenerationStats,
     text: str | None,
     reasoning: str = "",
     truncated: bool = False,
@@ -689,6 +699,7 @@ def response_object(
         "max_output_tokens": request.max_output_tokens,
         "temperature": request.temperature,
         "top_p": request.top_p,
+        "usage": responses_usage(stats) if text is not None else None,
     }
 
 
@@ -714,7 +725,9 @@ async def stream_response_events(
         "reasoning_id": reasoning_id,
     }
 
-    yield event("response.created", response=response_object(**ids, text=None))
+    yield event(
+        "response.created", response=response_object(**ids, stats=stats, text=None)
+    )
 
     text = ""
     reasoning = ""
@@ -745,14 +758,28 @@ async def stream_response_events(
     yield event(
         "response.incomplete" if truncated else "response.completed",
         response=response_object(
-            **ids, text=text, reasoning=reasoning, truncated=truncated
+            **ids,
+            stats=stats,
+            text=text,
+            reasoning=reasoning,
+            truncated=truncated,
         ),
     )
 
 
-def chat_usage(stats: GenerationStats) -> dict[str, int]:
+def responses_usage(stats: GenerationStats) -> dict[str, Any]:
+    return {
+        "input_tokens": stats.prompt_tokens,
+        "input_tokens_details": {"cached_tokens": stats.cached_tokens},
+        "output_tokens": stats.tokens,
+        "total_tokens": stats.prompt_tokens + stats.tokens,
+    }
+
+
+def chat_usage(stats: GenerationStats) -> dict[str, Any]:
     return {
         "prompt_tokens": stats.prompt_tokens,
+        "prompt_tokens_details": {"cached_tokens": stats.cached_tokens},
         "completion_tokens": stats.tokens,
         "total_tokens": stats.prompt_tokens + stats.tokens,
     }
@@ -926,6 +953,11 @@ async def responses(
         messages=messages,
         images=images,
         stats=stats,
+        **(
+            {"prompt_cache_key": normalize_prompt_cache_key(request.prompt_cache_key)}
+            if not image_urls
+            else {}
+        ),
     )
     ids = {
         "request": request,
@@ -943,7 +975,13 @@ async def responses(
 
     text, reasoning = await collect(chunks)
     truncated = stats.truncated(request.max_output_tokens)
-    return response_object(**ids, text=text, reasoning=reasoning, truncated=truncated)
+    return response_object(
+        **ids,
+        stats=stats,
+        text=text,
+        reasoning=reasoning,
+        truncated=truncated,
+    )
 
 
 @app.post("/v1/chat/completions")
@@ -978,6 +1016,11 @@ async def chat_completions(
         stats=stats,
         tools=tools,
         schema=schema,
+        **(
+            {"prompt_cache_key": normalize_prompt_cache_key(request.prompt_cache_key)}
+            if not image_urls
+            else {}
+        ),
     )
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
 
