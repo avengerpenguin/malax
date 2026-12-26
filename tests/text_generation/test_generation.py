@@ -32,7 +32,7 @@ def test_text_runner_reports_prefill_progress_without_leaking_into_output(
             tokenizer = SimpleNamespace(
                 apply_chat_template=lambda *_args, **_kwargs: "prompt"
             )
-            return object(), tokenizer
+            return SimpleNamespace(layers=[object()]), tokenizer
 
         async def run(self, function, *args, **kwargs):
             return function(*args, **kwargs)

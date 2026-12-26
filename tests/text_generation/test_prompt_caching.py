@@ -1,6 +1,8 @@
 import re
 import uuid
 
+import pytest
+
 
 def test_multi_turn_prompt_cache(api, model):
     cache_key = f"test-pet-recall-{uuid.uuid4().hex}"
@@ -32,3 +34,17 @@ def test_multi_turn_prompt_cache(api, model):
     )
     assert r2.text and re.search(r"\bmango\b", r2.text, re.IGNORECASE), r2
     assert 0 < r2.cached_tokens < r2.input_tokens
+
+
+@pytest.mark.parametrize("keyed", [False, True])
+def test_rotating_cache_prefill_above_quantization_threshold(api, keyed):
+    result = api.create(
+        model="mlx-community/gemma-3-1b-it-4bit",
+        user="test " * 6000,
+        temperature=0,
+        max_tokens=1,
+        prompt_cache_key=f"long-prompt-{uuid.uuid4().hex}" if keyed else None,
+    )
+
+    assert result.input_tokens > 5000
+    assert result.cached_tokens == 0

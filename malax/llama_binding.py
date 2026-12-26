@@ -6,6 +6,9 @@ from typing import Any
 from llama_cpp import Llama, llama_cpp
 
 
+MAX_GGUF_PROMPT_STATE_BYTES = 256 * 1024**2
+
+
 class BindingConfigurationError(RuntimeError):
     """The installed llama-cpp-python build cannot apply the required options."""
 
@@ -65,6 +68,32 @@ class EngramLlama(Llama):
             if not removed:
                 return False
         self.n_tokens = prefix_tokens
+        self._requires_eval = True
+        return True
+
+    def save_prompt_state(self) -> bytes | None:
+        size = llama_cpp.llama_state_seq_get_size(self._ctx.ctx, 0)
+        if size <= 0 or size > MAX_GGUF_PROMPT_STATE_BYTES:
+            return None
+        buffer = (ctypes.c_uint8 * size)()
+        copied = llama_cpp.llama_state_seq_get_data(self._ctx.ctx, buffer, size, 0)
+        if copied <= 0 or copied > size:
+            return None
+        return bytes(buffer[:copied])
+
+    def restore_prompt_state(self, state: bytes, token_count: int) -> bool:
+        if not state or token_count <= 0 or len(state) > MAX_GGUF_PROMPT_STATE_BYTES:
+            return False
+        buffer = (ctypes.c_uint8 * len(state)).from_buffer_copy(state)
+        try:
+            restored = llama_cpp.llama_state_seq_set_data(
+                self._ctx.ctx, buffer, len(state), 0
+            )
+        except Exception:  # noqa: BLE001 - unsupported snapshots fall back cold.
+            return False
+        if restored <= 0:
+            return False
+        self.n_tokens = token_count
         self._requires_eval = True
         return True
 

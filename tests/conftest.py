@@ -104,7 +104,9 @@ class ResponsesAPI:
             **sampling,
         )
         input_tokens, cached_tokens = _result_usage(
-            getattr(r, "usage", None), "input_tokens", "input_tokens_details"
+            getattr(r, "usage", None),
+            "input_tokens",
+            "input_tokens_details",
         )
         return Result(
             text=r.output_text,
@@ -230,7 +232,22 @@ def api(request, client):
         # Doesn't think
         "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
         "bartowski/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M",
-    ]
+        # Uses sliding window RotatingKVCache so reproduces NotImplementedError: RotatingKVCache Quantization NYI
+        # In mlx-lm where we cannot set kv_bits on these models
+        "mlx-community/gemma-3-1b-it-4bit",
+        # Large models used for full coverage, but only when run locally
+        pytest.param(
+            "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
+            marks=pytest.mark.local_only,
+        ),
+        pytest.param(
+            "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS",
+            marks=pytest.mark.local_only,
+        ),
+        pytest.param(
+            "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit", marks=pytest.mark.local_only
+        ),
+    ],
 )
 def model(request):
     return request.param

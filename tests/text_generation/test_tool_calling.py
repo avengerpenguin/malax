@@ -61,7 +61,8 @@ def test_calls_tool(client, model):
     "model",
     [
         "unsloth/Muse-Glimmer-1.5-30B-GGUF:Q8_0",
-        "mlx-community/Qwen4-35B-A3B-3bit",
+        "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS",
+        "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
     ],
 )
 @pytest.mark.local_only

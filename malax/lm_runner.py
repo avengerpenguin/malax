@@ -12,7 +12,7 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 from mlx_lm import load
 from mlx_lm.generate import generate_step, stream_generate
-from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.models.cache import RotatingKVCache, make_prompt_cache
 from mlx_lm.sample_utils import make_sampler
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
@@ -43,6 +43,7 @@ def render_prompt(
 
 
 MAX_PROMPT_CACHE_BYTES = 256 * 1024**2
+_TEMPLATE_TURN_END_TOKENS = ("<end_of_turn>", "<|eot_id|>", "<|im_end|>", "<|eot|>")
 
 
 @dataclass
@@ -50,6 +51,7 @@ class _PreparedPrompt:
     tokens: list[int]
     prefix_tokens: int
     reused_tokens: int
+    kv_bits: int | None
     cache: Any
     checkpoint: PromptCacheSlot | None
 
@@ -84,6 +86,30 @@ def _cache_bytes(cache: Any) -> int:
         for _, value in tree_flatten(layer.state)
         if isinstance(value, mx.array)
     )
+
+
+def _has_rotating_cache(cache: Any) -> bool:
+    if isinstance(cache, RotatingKVCache):
+        return True
+    children = getattr(cache, "caches", None)
+    if children is None and isinstance(cache, (list, tuple)):
+        children = cache
+    return children is not None and any(
+        _has_rotating_cache(child) for child in children
+    )
+
+
+def _kv_cache_bits(cache: Any) -> int | None:
+    return None if _has_rotating_cache(cache) else 8
+
+
+def _add_template_turn_end_tokens(tokenizer: Any, prompt: str) -> None:
+    add_eos_token = getattr(tokenizer, "add_eos_token", None)
+    if add_eos_token is None:
+        return
+    for token in _TEMPLATE_TURN_END_TOKENS:
+        if token in prompt:
+            add_eos_token(token)
 
 
 def _invalidate_prompt_cache(active_model: ActiveModel, key: str | None) -> None:
@@ -126,6 +152,7 @@ def _prepare_prompt(
     else:
         cache = make_prompt_cache(model)
 
+    kv_bits = _kv_cache_bits(cache)
     report_progress(reused_tokens, len(tokens))
     missing_prefix = tokens[reused_tokens:prefix_tokens]
     if missing_prefix:
@@ -134,7 +161,7 @@ def _prepare_prompt(
             model,
             max_tokens=0,
             prompt_cache=cache,
-            kv_bits=8,
+            kv_bits=kv_bits,
             kv_group_size=64,
             prompt_progress_callback=lambda processed, _total: report_progress(
                 reused_tokens + processed, len(tokens)
@@ -160,6 +187,7 @@ def _prepare_prompt(
         tokens=tokens,
         prefix_tokens=prefix_tokens,
         reused_tokens=reused_tokens,
+        kv_bits=kv_bits,
         cache=cache,
         checkpoint=checkpoint,
     )
@@ -219,6 +247,7 @@ async def stream_lm_generate(
         await active_model.run(_invalidate_prompt_cache, active_model, cache_key)
         try:
             prompt = render_prompt(tokenizer, messages, tools)
+            _add_template_turn_end_tokens(tokenizer, prompt)
             splitter = (
                 ThinkSplitter(starts_in_reasoning(prompt), prompt)
                 if schema is None
@@ -249,6 +278,7 @@ async def stream_lm_generate(
 
             prepared = None
             stream_prompt: Any = prompt
+            kv_bits = 8
             if cache_key is not None:
                 stable_prompt = render_prompt(
                     tokenizer, messages, tools, add_generation_prompt=False
@@ -265,6 +295,7 @@ async def stream_lm_generate(
                 )
                 stream_prompt = prepared.tokens[prepared.prefix_tokens :]
                 extra["prompt_cache"] = prepared.cache
+                kv_bits = prepared.kv_bits
                 extra["prompt_progress_callback"] = lambda processed, _total: (
                     report_prompt_progress(
                         prepared.prefix_tokens + processed, len(prepared.tokens)
@@ -278,6 +309,10 @@ async def stream_lm_generate(
                         extra["logits_processors"],
                         prepared.tokens[: prepared.prefix_tokens],
                     )
+            else:
+                prompt_cache = await active_model.run(make_prompt_cache, model)
+                kv_bits = await active_model.run(_kv_cache_bits, prompt_cache)
+                extra["prompt_cache"] = prompt_cache
 
             print(
                 f"[{model_name}] starting prompt prefill/generation",
@@ -297,7 +332,7 @@ async def stream_lm_generate(
                     top_p=top_p if top_p is not None else 0.0,
                 ),
                 prompt_progress_callback=prompt_progress_callback,
-                kv_bits=8,  # start at 8; drop to 4 for huge contexts
+                kv_bits=kv_bits,
                 kv_group_size=64,
                 **extra,
             )

@@ -411,6 +411,24 @@ def _prompt_suffix(
                 reused_tokens = prefix
                 suffix = tokens[prefix:]
                 reset = False
+            else:
+                restore = getattr(model, "restore_prompt_state", None)
+                state_tokens = len(slot.tokens)
+                if (
+                    slot.state is not None
+                    and state_tokens > 0
+                    and state_tokens <= prefix
+                    and state_tokens < len(tokens)
+                    and restore is not None
+                ):
+                    try:
+                        restored = restore(slot.state, state_tokens)
+                    except Exception:  # noqa: BLE001 - rejected state falls back cold.
+                        restored = False
+                    if restored:
+                        reused_tokens = state_tokens
+                        suffix = tokens[state_tokens:]
+                        reset = False
 
     if active_model is not None:
         # The single native context is now either trimmed or about to be reset.
@@ -470,6 +488,8 @@ def generate_gguf(
     generation_tokens, reset, reused_tokens = _prompt_suffix(
         model, active_model, key, tokens
     )
+    checkpoint_state = None
+    save_prompt_state = getattr(model, "save_prompt_state", None)
     generated = model.generate(
         generation_tokens,
         temp=temperature if temperature is not None else 0.0,
@@ -484,6 +504,18 @@ def generate_gguf(
     with closing(generated):
         for _ in range(min(max_tokens, remaining)):
             token = next(generated, None)
+            if (
+                key is not None
+                and active_model is not None
+                and checkpoint_state is None
+                and save_prompt_state is not None
+                and token is not None
+                and model.n_tokens == len(tokens)
+            ):
+                try:
+                    checkpoint_state = save_prompt_state()
+                except Exception:  # noqa: BLE001 - state snapshots are optional.
+                    checkpoint_state = None
             if reused_tokens and not suffix_evaluated:
                 stats.cached_tokens = reused_tokens
                 suffix_evaluated = True
@@ -505,6 +537,7 @@ def generate_gguf(
             key=key,
             backend="gguf",
             tokens=tuple(tokens),
+            state=checkpoint_state,
         )
 
 

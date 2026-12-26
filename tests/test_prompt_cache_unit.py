@@ -1,6 +1,6 @@
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -12,6 +12,7 @@ from conftest import ChatCompletionsAPI, ResponsesAPI
 from malax import server
 from malax import lm_runner
 from malax import gguf_runner
+from malax import llama_binding
 from malax.server import (
     ChatCompletionsRequest,
     ChatStreamOptions,
@@ -372,6 +373,10 @@ class FakeKVCache:
         self.state = mx.array([], dtype=mx.int32)
 
 
+class FakeRotatingKVCache(FakeKVCache):
+    pass
+
+
 class FakeActiveModel:
     def __init__(self):
         self.model = object()
@@ -389,17 +394,21 @@ class FakeActiveModel:
         return function(*args, **kwargs)
 
 
-def _install_fake_mlx(monkeypatch, *, stream_chunks=("answer",)):
+def _install_fake_mlx(monkeypatch, *, stream_chunks=("answer",), rotating=False):
     prefill_inputs = []
+    prefill_kv_bits = []
     generation_inputs = []
+    generation_kv_bits = []
 
     def make_cache(_model):
-        return [FakeKVCache()]
+        cache_type = FakeRotatingKVCache if rotating else FakeKVCache
+        return [cache_type()]
 
-    def generate_step(prompt, _model, *, max_tokens, prompt_cache, **_kwargs):
+    def generate_step(prompt, _model, *, max_tokens, prompt_cache, **kwargs):
         assert max_tokens == 0
         tokens = prompt.tolist()
         prefill_inputs.append(tokens)
+        prefill_kv_bits.append(kwargs.get("kv_bits"))
         prompt_cache[0].state = mx.concatenate(
             [prompt_cache[0].state, prompt.astype(mx.int32)]
         )
@@ -409,6 +418,7 @@ def _install_fake_mlx(monkeypatch, *, stream_chunks=("answer",)):
         tokens = list(prompt)
         cache = kwargs.get("prompt_cache")
         generation_inputs.append(tokens)
+        generation_kv_bits.append(kwargs.get("kv_bits"))
 
         def generate():
             if cache is not None:
@@ -426,10 +436,13 @@ def _install_fake_mlx(monkeypatch, *, stream_chunks=("answer",)):
         return generate()
 
     monkeypatch.setattr(lm_runner, "TokenizerWrapper", FakeTokenizer)
+    monkeypatch.setattr(
+        lm_runner, "RotatingKVCache", FakeRotatingKVCache, raising=False
+    )
     monkeypatch.setattr(lm_runner, "make_prompt_cache", make_cache)
     monkeypatch.setattr(lm_runner, "generate_step", generate_step)
     monkeypatch.setattr(lm_runner, "stream_generate", stream_generate)
-    return prefill_inputs, generation_inputs
+    return prefill_inputs, generation_inputs, prefill_kv_bits, generation_kv_bits
 
 
 async def _run_text_turn(active_model, messages, key, stats=None):
@@ -450,7 +463,7 @@ async def _run_text_turn(active_model, messages, key, stats=None):
 
 
 def test_mlx_checkpoint_reuses_only_verified_prompt_prefix(monkeypatch):
-    prefill_inputs, generation_inputs = _install_fake_mlx(monkeypatch)
+    prefill_inputs, generation_inputs, _, _ = _install_fake_mlx(monkeypatch)
 
     async def exercise():
         active = FakeActiveModel()
@@ -492,7 +505,7 @@ def _prompt_tokens(tokenizer, messages):
 
 
 def test_mlx_divergent_prefix_key_switch_and_opt_out_are_cold(monkeypatch):
-    prefill_inputs, _ = _install_fake_mlx(monkeypatch)
+    prefill_inputs, _, _, _ = _install_fake_mlx(monkeypatch)
 
     async def exercise():
         active = FakeActiveModel()
@@ -530,6 +543,142 @@ def test_mlx_oversized_checkpoint_is_not_retained(monkeypatch):
         assert active.prompt_cache is None
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("prompt_length", [4900, 5100])
+def test_mlx_rotating_cache_disables_quantization_for_keyed_prefill_and_decode(
+    monkeypatch, prompt_length
+):
+    _, _, prefill_kv_bits, generation_kv_bits = _install_fake_mlx(
+        monkeypatch, rotating=True
+    )
+
+    async def exercise():
+        active = FakeActiveModel()
+        messages = [
+            {"role": "user", "content": "x" * prompt_length},
+        ]
+        _, stats = await _run_text_turn(active, messages, "rotating")
+        checkpoint_tokens = len(active.prompt_cache.tokens)
+        _, followup_stats = await _run_text_turn(
+            active,
+            [
+                *messages,
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "Follow up."},
+            ],
+            "rotating",
+        )
+
+        assert (stats.prompt_tokens > 5000) == (prompt_length > 5000)
+        assert stats.cached_tokens == 0
+        assert followup_stats.cached_tokens == checkpoint_tokens
+        assert 0 < followup_stats.cached_tokens < followup_stats.prompt_tokens
+        assert prefill_kv_bits == [None, None]
+        assert generation_kv_bits == [None, None]
+
+    asyncio.run(exercise())
+
+
+def test_mlx_rotating_cache_disables_quantization_for_unkeyed_generation(monkeypatch):
+    _, _, prefill_kv_bits, generation_kv_bits = _install_fake_mlx(
+        monkeypatch, rotating=True
+    )
+
+    async def exercise():
+        active = FakeActiveModel()
+        messages = [{"role": "user", "content": "x" * 5100}]
+        _, stats = await _run_text_turn(active, messages, None)
+
+        assert stats.prompt_tokens > 5000
+        assert not prefill_kv_bits
+        assert generation_kv_bits == [None]
+        assert active.prompt_cache is None
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("key", [None, "standard"])
+def test_mlx_standard_cache_keeps_eight_bit_quantization(monkeypatch, key):
+    _, _, prefill_kv_bits, generation_kv_bits = _install_fake_mlx(monkeypatch)
+
+    async def exercise():
+        active = FakeActiveModel()
+        messages = [{"role": "user", "content": "x" * 5100}]
+        await _run_text_turn(active, messages, key)
+
+        assert prefill_kv_bits == ([8] if key else [])
+        assert generation_kv_bits == [8]
+
+    asyncio.run(exercise())
+
+
+def test_mlx_quantization_policy_checks_mixed_and_nested_cache_types():
+    from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
+
+    assert lm_runner._kv_cache_bits([KVCache(), KVCache()]) == 8
+    assert lm_runner._kv_cache_bits([KVCache(), RotatingKVCache(max_size=256)]) is None
+    assert (
+        lm_runner._kv_cache_bits(
+            [KVCache(), CacheList(KVCache(), RotatingKVCache(max_size=256))]
+        )
+        is None
+    )
+
+
+def test_mlx_template_turn_end_is_added_without_stopping_channel_ends():
+    added_tokens = []
+    tokenizer = SimpleNamespace(add_eos_token=added_tokens.append)
+
+    lm_runner._add_template_turn_end_tokens(tokenizer, "<end_of_turn><|eom|><|eot|>")
+
+    assert added_tokens == ["<end_of_turn>", "<|eot|>"]
+
+
+def test_engram_binding_round_trips_bounded_native_prompt_state(monkeypatch):
+    native_calls = []
+    binding = llama_binding.EngramLlama.__new__(llama_binding.EngramLlama)
+    binding._stack = ExitStack()
+    binding._ctx = SimpleNamespace(ctx=object())
+    binding.n_tokens = 8
+    binding._requires_eval = False
+
+    def get_data(_ctx, buffer, size, seq_id):
+        assert size == 3
+        assert seq_id == 0
+        for index, value in enumerate((1, 2, 3)):
+            buffer[index] = value
+        return size
+
+    def set_data(_ctx, buffer, size, seq_id):
+        native_calls.append((bytes(buffer[:size]), seq_id))
+        return size
+
+    monkeypatch.setattr(
+        llama_binding.llama_cpp, "llama_state_seq_get_size", lambda *_: 3
+    )
+    monkeypatch.setattr(llama_binding.llama_cpp, "llama_state_seq_get_data", get_data)
+    monkeypatch.setattr(llama_binding.llama_cpp, "llama_state_seq_set_data", set_data)
+
+    state = binding.save_prompt_state()
+
+    assert state == b"\x01\x02\x03"
+    assert binding.restore_prompt_state(state, 7)
+    assert native_calls == [(state, 0)]
+    assert binding.n_tokens == 7
+    assert binding._requires_eval
+
+
+def test_engram_binding_skips_oversized_prompt_state(monkeypatch):
+    binding = llama_binding.EngramLlama.__new__(llama_binding.EngramLlama)
+    binding._stack = ExitStack()
+    binding._ctx = SimpleNamespace(ctx=object())
+    monkeypatch.setattr(llama_binding, "MAX_GGUF_PROMPT_STATE_BYTES", 2)
+    monkeypatch.setattr(
+        llama_binding.llama_cpp, "llama_state_seq_get_size", lambda *_: 3
+    )
+
+    assert binding.save_prompt_state() is None
 
 
 def test_mlx_cancelled_generation_does_not_publish_checkpoint(monkeypatch):
@@ -585,7 +734,10 @@ class FakeGGUFModel:
     def __init__(self, *, trim_result=True, prompt_tokens=12):
         self.trim_result = trim_result
         self.prompt_tokens = prompt_tokens
+        self.n_tokens = 0
         self.trim_calls = []
+        self.eval_calls = []
+        self.restore_calls = []
         self.generate_calls = []
         self._model = SimpleNamespace(vocab=object())
 
@@ -594,10 +746,32 @@ class FakeGGUFModel:
 
     def trim_prompt_suffix(self, prefix_tokens):
         self.trim_calls.append(prefix_tokens)
+        if self.trim_result:
+            self.n_tokens = prefix_tokens
         return self.trim_result
+
+    def reset(self):
+        self.n_tokens = 0
+
+    def evaluate_tokens(self, tokens):
+        self.eval_calls.append(list(tokens))
+        self.n_tokens += len(tokens)
+
+    eval = evaluate_tokens
+
+    def save_prompt_state(self):
+        return b"prompt-state"
+
+    def restore_prompt_state(self, state, token_count):
+        self.restore_calls.append((state, token_count))
+        self.n_tokens = token_count
+        return True
 
     def generate(self, tokens, **kwargs):
         self.generate_calls.append((list(tokens), kwargs))
+        if kwargs.get("reset"):
+            self.n_tokens = 0
+        self.n_tokens += len(tokens)
         yield 99
 
     def detokenize(self, _tokens, *, special):
@@ -641,11 +815,13 @@ def test_gguf_reuses_only_common_prompt_prefix_and_counts_after_eval(monkeypatch
     assert model.trim_calls == [3]
     suffix, options = model.generate_calls[0]
     assert suffix == [5, 6]
+    assert not model.eval_calls
     assert options["reset"] is False
     assert stats.prompt_tokens == len(new_prompt)
     assert stats.cached_tokens == 3
     assert stats.cached_tokens < stats.prompt_tokens
     assert active.prompt_cache.tokens == tuple(new_prompt)
+    assert active.prompt_cache.state == b"prompt-state"
     assert 99 not in active.prompt_cache.tokens
 
 
@@ -665,6 +841,7 @@ def test_gguf_identical_prompt_leaves_one_fresh_token(monkeypatch):
 
     assert model.trim_calls == [len(tokens) - 1]
     assert model.generate_calls[0][0] == [tokens[-1]]
+    assert not model.eval_calls
     assert stats.cached_tokens == len(tokens) - 1
 
 
@@ -687,10 +864,38 @@ def test_gguf_trim_rejection_falls_back_to_full_cold_prefill(monkeypatch, trim_r
 
     _, stats = _collect_gguf(model, active, "agent", tokens)
 
+    assert not model.eval_calls
     assert model.generate_calls[0][0] == tokens
     assert model.generate_calls[0][1]["reset"] is True
     assert stats.cached_tokens == 0
     assert active.prompt_cache.tokens == tuple(tokens)
+    assert active.prompt_cache.state == b"prompt-state"
+
+
+def test_gguf_restores_native_prompt_state_when_trim_is_rejected(monkeypatch):
+    pytest.importorskip("llama_cpp")
+    import llama_cpp
+
+    old_tokens = (1, 2, 3, 4)
+    tokens = [1, 2, 3, 4, 5]
+    active = SimpleNamespace(
+        prompt_cache=PromptCacheSlot(
+            "agent", "gguf", old_tokens, state=b"prior-prompt-state"
+        )
+    )
+    model = FakeGGUFModel(trim_result=False)
+    monkeypatch.setattr(gguf_runner, "render_prompt", lambda *_args: ("prompt", tokens))
+    monkeypatch.setattr(llama_cpp, "llama_vocab_is_eog", lambda *_args: False)
+
+    _, stats = _collect_gguf(model, active, "agent", tokens)
+
+    assert model.trim_calls == [len(old_tokens)]
+    assert model.restore_calls == [(b"prior-prompt-state", len(old_tokens))]
+    assert not model.eval_calls
+    assert model.generate_calls[0][0] == tokens[-1:]
+    assert model.generate_calls[0][1]["reset"] is False
+    assert stats.cached_tokens == len(old_tokens)
+    assert stats.cached_tokens < stats.prompt_tokens
 
 
 @pytest.mark.parametrize("key", [None, "", " none ", "other-agent"])
