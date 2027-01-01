@@ -41,7 +41,6 @@ from malax.gguf_runner import (
     parse_gguf_model_id,
     stream_gguf_generate,
 )
-from malax.lm_runner import stream_lm_generate
 from malax.mflux_runner import (
     ImageEditRequest,
     ImageGenerationRequest,
@@ -579,12 +578,12 @@ async def generation_runner(
 ) -> Callable[..., AsyncGenerator[Delta, None]]:
     parsed = parse_gguf_model_id(model)
     if parsed is None:
-        return stream_mlx_generate if image_urls else stream_lm_generate
+        return stream_mlx_generate
     repo, selector = parsed
     if not selector:
         weight_sets = await asyncio.to_thread(list_gguf_weight_files, repo)
         if not weight_sets:
-            return stream_mlx_generate if image_urls else stream_lm_generate
+            return stream_mlx_generate
     if image_urls:
         raise HTTPException(400, "GGUF image inputs are not supported yet")
     return stream_gguf_generate

@@ -8,7 +8,6 @@ from huggingface_hub.errors import GatedRepoError
 
 from malax import gguf_runner
 from malax.gguf_runner import stream_gguf_generate
-from malax.lm_runner import stream_lm_generate
 from malax.mlx_runtime import ActiveModel
 from malax.server import GenerationResponse, generation_runner
 from malax.vlm_runner import Delta, GenerationStats, stream_mlx_generate
@@ -479,8 +478,8 @@ def test_load_gguf_reports_gated_repository(monkeypatch):
 @pytest.mark.parametrize(
     "model, image_urls, weight_sets, expected",
     [
-        ("local-model", [], [], stream_lm_generate),
-        ("owner/model", [], [], stream_lm_generate),
+        ("local-model", [], [], stream_mlx_generate),
+        ("owner/model", [], [], stream_mlx_generate),
         (
             "owner/model",
             ["https://example.org/image.jpg"],
@@ -501,7 +500,14 @@ def test_load_gguf_reports_gated_repository(monkeypatch):
             stream_gguf_generate,
         ),
     ],
-    ids=["local-model", "bare-mlx", "bare-mlx-image", "bare-gguf", "tagged", "qwen4"],
+    ids=[
+        "local-model-text",
+        "bare-mlx-text",
+        "bare-mlx-image",
+        "bare-gguf",
+        "tagged",
+        "qwen4",
+    ],
 )
 async def test_generation_runner_selects_backend(
     monkeypatch, model, image_urls, weight_sets, expected
@@ -768,7 +774,7 @@ async def test_interrupted_gguf_stream_closes_before_model_switch(monkeypatch):
             await response.stream_response(send)
         assert not active_model.lock.locked()
         async with active_model.session():
-            await active_model.load("owner/model", load_mlx, backend="lm")
+            await active_model.load("owner/model", load_mlx, backend="vlm")
             await active_model.unload()
 
     assert [event for event, _ in lifecycle] == [
@@ -783,14 +789,14 @@ async def test_interrupted_gguf_stream_closes_before_model_switch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_active_model_reloads_same_repo_for_different_backends():
+async def test_active_model_reuses_same_repo_for_text_and_image_requests():
     executor = ThreadPoolExecutor(max_workers=1)
     active_model = ActiveModel(executor)
     try:
-        lm_model = await active_model.load("same/repo", object, backend="lm")
-        vlm_model = await active_model.load("same/repo", object, backend="vlm")
+        text_model = await active_model.load("same/repo", object, backend="vlm")
+        image_model = await active_model.load("same/repo", object, backend="vlm")
 
-        assert vlm_model is not lm_model
+        assert image_model is text_model
         assert active_model.name == "same/repo"
         assert active_model.backend == "vlm"
     finally:

@@ -232,8 +232,7 @@ def api(request, client):
         # Doesn't think
         "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
         "bartowski/Qwen2.5-0.5B-Instruct-GGUF:Q4_K_M",
-        # Uses sliding window RotatingKVCache so reproduces NotImplementedError: RotatingKVCache Quantization NYI
-        # In mlx-lm where we cannot set kv_bits on these models
+        # Uses a sliding-window cache, which must not be quantized by the VLM runner.
         "mlx-community/gemma-3-1b-it-4bit",
         # Large models used for full coverage, but only when run locally
         pytest.param(
@@ -241,7 +240,7 @@ def api(request, client):
             marks=pytest.mark.local_only,
         ),
         pytest.param(
-            "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS",
+            "unsloth/Qwen4-35B-A3B-MLX-4bit",
             marks=pytest.mark.local_only,
         ),
         pytest.param(

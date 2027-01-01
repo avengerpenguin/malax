@@ -3,8 +3,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 from conftest import data_uri
-from malax.lm_runner import stream_lm_generate
-from malax.vlm_runner import GenerationStats
+from malax.vlm_runner import GenerationStats, stream_mlx_generate
 
 OTTER = (
     "https://upload.wikimedia.org/wikipedia/commons/d/d3/Fischotter%2C_Lutra_Lutra.JPG"
@@ -20,27 +19,31 @@ def test_answers_question(api):
     assert "isinstance" in r.text
 
 
-def test_text_runner_reports_prefill_progress_without_leaking_into_output(
-    monkeypatch, capsys
-):
+def test_text_runner_does_not_leak_prefill_progress_into_output(monkeypatch, capsys):
     class FakeActiveModel:
+        def __init__(self):
+            self.model = SimpleNamespace(
+                language_model=object(), config=SimpleNamespace(model_type="test")
+            )
+            self.processor = SimpleNamespace(
+                apply_chat_template=lambda *_args, **_kwargs: "prompt",
+                encode=lambda text, *, add_special_tokens: list(range(len(text))),
+            )
+
         @asynccontextmanager
         async def session(self):
             yield
 
         async def load(self, *_args, **_kwargs):
-            tokenizer = SimpleNamespace(
-                apply_chat_template=lambda *_args, **_kwargs: "prompt"
-            )
-            return SimpleNamespace(layers=[object()]), tokenizer
+            return self.model, self.processor, self.model.config
 
         async def run(self, function, *args, **kwargs):
             return function(*args, **kwargs)
 
-    def fake_stream_generate(*_args, prompt_progress_callback, **_kwargs):
-        prompt_progress_callback(0, 10)
-        prompt_progress_callback(4, 10)
-        prompt_progress_callback(10, 10)
+    def fake_stream_generate(*_args, **_kwargs):
+        print("prompt prefill: 0/10 tokens")
+        print("prompt prefill: 4/10 tokens")
+        print("prompt prefill: 10/10 tokens")
         yield SimpleNamespace(
             text="answer",
             generation_tokens=1,
@@ -48,10 +51,11 @@ def test_text_runner_reports_prefill_progress_without_leaking_into_output(
             finish_reason="stop",
         )
 
-    monkeypatch.setattr("malax.lm_runner.stream_generate", fake_stream_generate)
+    monkeypatch.setattr("malax.vlm_runner.stream_generate", fake_stream_generate)
+    monkeypatch.setattr("malax.vlm_runner.make_prompt_cache", lambda _model: [])
 
     async def generate():
-        chunks = stream_lm_generate(
+        chunks = stream_mlx_generate(
             active_model=FakeActiveModel(),
             model_name="test/model",
             max_tokens=10,

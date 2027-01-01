@@ -1,18 +1,16 @@
 import asyncio
 import json
-from contextlib import ExitStack, asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
+from conftest import ChatCompletionsAPI, ResponsesAPI
 from starlette.requests import Request
 
-from conftest import ChatCompletionsAPI, ResponsesAPI
-from malax import server
-from malax import lm_runner
-from malax import gguf_runner
-from malax import llama_binding
+from malax import gguf_runner, llama_binding, server, vlm_runner
+from malax.mlx_runtime import ActiveModel, PromptCacheSlot
 from malax.server import (
     ChatCompletionsRequest,
     ChatStreamOptions,
@@ -27,7 +25,6 @@ from malax.server import (
     stream_response_events,
 )
 from malax.vlm_runner import Delta, GenerationStats
-from malax.mlx_runtime import ActiveModel, PromptCacheSlot
 
 
 class Recorder:
@@ -371,15 +368,29 @@ class FakeTokenizer:
 class FakeKVCache:
     def __init__(self):
         self.state = mx.array([], dtype=mx.int32)
+        self.offset = 0
+
+    def is_trimmable(self):
+        return True
+
+    def trim(self, tokens):
+        if tokens:
+            self.state = self.state[:-tokens]
+            self.offset -= tokens
 
 
-class FakeRotatingKVCache(FakeKVCache):
-    pass
+class RotatingKVCache(FakeKVCache):
+    max_size = 10_000
+
+
+FakeRotatingKVCache = RotatingKVCache
 
 
 class FakeActiveModel:
     def __init__(self):
-        self.model = object()
+        self.model = SimpleNamespace(
+            language_model=object(), config=SimpleNamespace(model_type="test")
+        )
         self.tokenizer = FakeTokenizer()
         self.prompt_cache = None
 
@@ -388,7 +399,7 @@ class FakeActiveModel:
         yield
 
     async def load(self, *_args, **_kwargs):
-        return self.model, self.tokenizer
+        return self.model, self.tokenizer, self.model.config
 
     async def run(self, function, *args, **kwargs):
         return function(*args, **kwargs)
@@ -400,54 +411,59 @@ def _install_fake_mlx(monkeypatch, *, stream_chunks=("answer",), rotating=False)
     generation_inputs = []
     generation_kv_bits = []
 
+    def apply_chat_template(processor, _config, messages, **kwargs):
+        return processor.apply_chat_template(messages, tokenize=False, **kwargs)
+
+    monkeypatch.setattr(vlm_runner, "apply_chat_template", apply_chat_template)
+
     def make_cache(_model):
         cache_type = FakeRotatingKVCache if rotating else FakeKVCache
         return [cache_type()]
 
-    def generate_step(prompt, _model, *, max_tokens, prompt_cache, **kwargs):
-        assert max_tokens == 0
-        tokens = prompt.tolist()
-        prefill_inputs.append(tokens)
-        prefill_kv_bits.append(kwargs.get("kv_bits"))
-        prompt_cache[0].state = mx.concatenate(
-            [prompt_cache[0].state, prompt.astype(mx.int32)]
-        )
-        return iter(())
-
-    def stream_generate(_model, _tokenizer, prompt, **kwargs):
-        tokens = list(prompt)
+    def stream_generate(_model, _processor, prompt, images=None, **kwargs):
+        tokens = vlm_runner._tokenize_prompt(_processor, _model.config, prompt)
         cache = kwargs.get("prompt_cache")
-        generation_inputs.append(tokens)
+        cache_state = kwargs.get("prompt_cache_state")
+        reused_tokens = 0
+        if cache_state is not None and cache_state.cache is not None:
+            prefix_tokens = cache_state.find_prefix_length(tokens)
+            tokens_to_drop = vlm_runner._cache_trim_amount(cache, prefix_tokens)
+            if 0 < prefix_tokens < len(tokens) and tokens_to_drop is not None:
+                assert vlm_runner._trim_cache(cache, tokens_to_drop)
+                reused_tokens = prefix_tokens
+        fresh_tokens = tokens[reused_tokens:]
+        prefill_inputs.append(fresh_tokens)
+        generation_inputs.append(fresh_tokens)
         generation_kv_bits.append(kwargs.get("kv_bits"))
+        if cache_state is not None:
+            prefill_kv_bits.append(kwargs.get("kv_bits"))
+        cache[0].state = mx.concatenate(
+            [cache[0].state, mx.array(fresh_tokens + [999], dtype=mx.int32)]
+        )
+        cache[0].offset += len(fresh_tokens) + 1
 
         def generate():
-            if cache is not None:
-                cache[0].state = mx.concatenate(
-                    [cache[0].state, mx.array([999], dtype=mx.int32)]
-                )
             for index, text in enumerate(stream_chunks):
                 yield SimpleNamespace(
                     text=text,
                     generation_tokens=index + 1,
                     prompt_tokens=len(tokens),
+                    cached_tokens=reused_tokens,
                     finish_reason="stop" if index == len(stream_chunks) - 1 else None,
                 )
+            if cache_state is not None:
+                cache_state.update(tokens + [999], cache)
 
         return generate()
 
-    monkeypatch.setattr(lm_runner, "TokenizerWrapper", FakeTokenizer)
-    monkeypatch.setattr(
-        lm_runner, "RotatingKVCache", FakeRotatingKVCache, raising=False
-    )
-    monkeypatch.setattr(lm_runner, "make_prompt_cache", make_cache)
-    monkeypatch.setattr(lm_runner, "generate_step", generate_step)
-    monkeypatch.setattr(lm_runner, "stream_generate", stream_generate)
+    monkeypatch.setattr(vlm_runner, "make_prompt_cache", make_cache)
+    monkeypatch.setattr(vlm_runner, "stream_generate", stream_generate)
     return prefill_inputs, generation_inputs, prefill_kv_bits, generation_kv_bits
 
 
 async def _run_text_turn(active_model, messages, key, stats=None):
     stats = stats or GenerationStats()
-    chunks = lm_runner.stream_lm_generate(
+    chunks = vlm_runner.stream_mlx_generate(
         active_model=active_model,
         model_name="local/test",
         max_tokens=8,
@@ -489,10 +505,9 @@ def test_mlx_checkpoint_reuses_only_verified_prompt_prefix(monkeypatch):
         assert second_stats.cached_tokens == len(first_slot.tokens)
         assert 0 < second_stats.cached_tokens < second_stats.prompt_tokens
         assert tuple(second_slot.tokens[: len(first_slot.tokens)]) == first_slot.tokens
-        assert prefill_inputs[1] == list(second_slot.tokens[len(first_slot.tokens) :])
-        assert generation_inputs[1] == list(
-            _prompt_tokens(active.tokenizer, second_messages)[len(second_slot.tokens) :]
-        )
+        second_prompt = _prompt_tokens(active.tokenizer, second_messages)
+        assert prefill_inputs[1] == list(second_prompt[len(first_slot.tokens) :])
+        assert generation_inputs[1] == list(second_prompt[len(first_slot.tokens) :])
         # Generation mutated its working cache, not the independent prompt-only checkpoint.
         assert second_slot.state[0].state.tolist() == list(second_slot.tokens)
 
@@ -500,8 +515,9 @@ def test_mlx_checkpoint_reuses_only_verified_prompt_prefix(monkeypatch):
 
 
 def _prompt_tokens(tokenizer, messages):
-    prompt = lm_runner.render_prompt(tokenizer, messages, None)
-    return lm_runner._tokenize_prompt(tokenizer, prompt)
+    config = SimpleNamespace(model_type="test")
+    prompt = vlm_runner.render_prompt(tokenizer, config, messages, 0, None)
+    return vlm_runner._tokenize_prompt(tokenizer, config, prompt)
 
 
 def test_mlx_divergent_prefix_key_switch_and_opt_out_are_cold(monkeypatch):
@@ -515,7 +531,7 @@ def test_mlx_divergent_prefix_key_switch_and_opt_out_are_cold(monkeypatch):
         divergent = [{"role": "user", "content": "Different conversation."}]
         _, diverged_stats = await _run_text_turn(active, divergent, "agent")
         assert diverged_stats.cached_tokens == 0
-        assert prefill_inputs[-1] == list(active.prompt_cache.tokens)
+        assert prefill_inputs[-1] == _prompt_tokens(active.tokenizer, divergent)
 
         _, switched_stats = await _run_text_turn(active, divergent, "other-agent")
         assert switched_stats.cached_tokens == 0
@@ -531,7 +547,7 @@ def test_mlx_divergent_prefix_key_switch_and_opt_out_are_cold(monkeypatch):
 
 def test_mlx_oversized_checkpoint_is_not_retained(monkeypatch):
     _install_fake_mlx(monkeypatch)
-    monkeypatch.setattr(lm_runner, "MAX_PROMPT_CACHE_BYTES", 1)
+    monkeypatch.setattr(vlm_runner, "MAX_PROMPT_CACHE_BYTES", 1)
 
     async def exercise():
         active = FakeActiveModel()
@@ -614,25 +630,67 @@ def test_mlx_standard_cache_keeps_eight_bit_quantization(monkeypatch, key):
 
 
 def test_mlx_quantization_policy_checks_mixed_and_nested_cache_types():
-    from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
-
-    assert lm_runner._kv_cache_bits([KVCache(), KVCache()]) == 8
-    assert lm_runner._kv_cache_bits([KVCache(), RotatingKVCache(max_size=256)]) is None
+    assert vlm_runner._kv_cache_bits([FakeKVCache(), FakeKVCache()]) == 8
+    assert vlm_runner._kv_cache_bits([FakeKVCache(), FakeRotatingKVCache()]) is None
     assert (
-        lm_runner._kv_cache_bits(
-            [KVCache(), CacheList(KVCache(), RotatingKVCache(max_size=256))]
+        vlm_runner._kv_cache_bits(
+            [
+                FakeKVCache(),
+                SimpleNamespace(caches=[FakeKVCache(), FakeRotatingKVCache()]),
+            ]
         )
         is None
     )
 
 
 def test_mlx_template_turn_end_is_added_without_stopping_channel_ends():
-    added_tokens = []
-    tokenizer = SimpleNamespace(add_eos_token=added_tokens.append)
+    from mlx_vlm.utils import StoppingCriteria
 
-    lm_runner._add_template_turn_end_tokens(tokenizer, "<end_of_turn><|eom|><|eot|>")
+    token_ids = {"<end_of_turn>": 2, "<|eom|>": 3, "<|eot|>": 4, "<|eot_id|>": 5}
+    tokenizer = SimpleNamespace(
+        add_eos_token=True,
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda token: token_ids.get(token, 0),
+    )
+    tokenizer.stopping_criteria = StoppingCriteria([1], tokenizer)
 
-    assert added_tokens == ["<end_of_turn>", "<|eot|>"]
+    for _ in range(2):
+        vlm_runner._add_template_turn_end_tokens(
+            tokenizer, "<end_of_turn><|eom|><|eot|><|im_end|>"
+        )
+
+    assert tokenizer.stopping_criteria.eos_token_ids == [1, 2, 4]
+    assert tokenizer.stopping_criteria(2)
+    assert not tokenizer.stopping_criteria(3)
+
+
+def test_mlx_template_turn_end_skips_boolean_tokenizer_flag():
+    tokenizer = SimpleNamespace(add_eos_token=True)
+
+    vlm_runner._add_template_turn_end_tokens(tokenizer, "<|im_end|>")
+
+
+@pytest.mark.parametrize(
+    "tokens,expected",
+    [
+        (mx.array([3, 4]), [1, 2, 3, 4]),
+        (mx.array([[3, 4]]), [[1, 2, 3, 4]]),
+    ],
+)
+def test_schema_logits_processor_receives_full_prompt_after_cache_reuse(
+    tokens, expected
+):
+    observed = []
+
+    def processor(tokens, logits):
+        observed.append(tokens.tolist())
+        return logits
+
+    wrapped = vlm_runner._prefix_logits_processors([processor], [1, 2])
+
+    wrapped[0](tokens, mx.array([0.0]))
+
+    assert observed == [expected]
 
 
 def test_engram_binding_round_trips_bounded_native_prompt_state(monkeypatch):
@@ -686,7 +744,7 @@ def test_mlx_cancelled_generation_does_not_publish_checkpoint(monkeypatch):
 
     async def exercise():
         active = FakeActiveModel()
-        chunks = lm_runner.stream_lm_generate(
+        chunks = vlm_runner.stream_mlx_generate(
             active_model=active,
             model_name="local/test",
             max_tokens=8,

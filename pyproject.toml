@@ -9,7 +9,6 @@ name = "malax"
 dependencies = [
     "anyio",
     "langchain >= 1.4.0",
-    "mlx-lm",
     "mlx-vlm",
     "mlx",
     "mflux",

@@ -287,7 +287,7 @@ def test_successful_generation_is_not_logged_as_rejected(
     async def generate(**kwargs):
         yield Delta("answer")
 
-    monkeypatch.setattr(server, "stream_lm_generate", generate)
+    monkeypatch.setattr(server, "stream_mlx_generate", generate)
     caplog.set_level(logging.WARNING, logger="uvicorn.error")
     response = http_client.post("/v1/chat/completions", json=CHAT)
 

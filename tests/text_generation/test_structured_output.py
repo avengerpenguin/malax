@@ -1,10 +1,11 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
 
-from malax import lm_runner
+from malax import vlm_runner
 from malax.mlx_runtime import ActiveModel
 from malax.vlm_runner import GenerationStats
 from conftest import MODEL
@@ -46,18 +47,30 @@ def test_json_object(client):
 @pytest.mark.asyncio
 async def test_failed_json_setup_does_not_prevent_unload(monkeypatch):
     class Model:
-        pass
+        language_model = object()
+        config = SimpleNamespace(model_type="test")
+
+    class Tokenizer:
+        def encode(self, text, *, add_special_tokens):
+            return [*([1] if add_special_tokens else []), *range(len(text))]
+
+    tokenizer = Tokenizer()
 
     def fail_setup(tokenizer, schema):
         raise ValueError("Cannot build JSON logits processor")
 
-    monkeypatch.setattr(lm_runner, "load", lambda *args, **kwargs: (Model(), object()))
-    monkeypatch.setattr(lm_runner, "render_prompt", lambda *args: "prompt")
-    monkeypatch.setattr(lm_runner, "json_logits_processors", fail_setup)
+    monkeypatch.setattr(vlm_runner, "resolve_model_path", lambda _name: "local/test")
+    monkeypatch.setattr(
+        vlm_runner, "load", lambda *_args, **_kwargs: (Model(), tokenizer)
+    )
+    monkeypatch.setattr(vlm_runner, "load_config", lambda _path: Model.config)
+    monkeypatch.setattr(vlm_runner, "render_prompt", lambda *args, **kwargs: "prompt")
+    monkeypatch.setattr(vlm_runner, "make_prompt_cache", lambda _model: [])
+    monkeypatch.setattr(vlm_runner, "json_logits_processors", fail_setup)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         active_model = ActiveModel(executor)
-        chunks = lm_runner.stream_lm_generate(
+        chunks = vlm_runner.stream_mlx_generate(
             active_model=active_model,
             model_name=MODEL,
             max_tokens=8,
